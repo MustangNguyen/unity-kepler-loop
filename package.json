@@ -5,12 +5,21 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test",
+    "test": "node --import tsx --test tests/*.test.ts",
     "dev": "tsx src/index.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "tsx": "^4.0.0",
     "typescript": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "bin": {
+    "kepler-loop": "bin/kepler-loop.js"
   }
 }

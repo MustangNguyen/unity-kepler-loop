@@ -2,9 +2,9 @@
 
 ## Mục tiêu
 
-Xây dựng framework điều phối task đa agent, dùng Kepler làm runtime cho Task, Session, Action, Resource và Worktree. Framework nhận raw ticket, chạy BA gate, điều phối batch 3–6 agent, gom report, retry/repair, integrate, verify và giữ evidence.
+Xây dựng framework điều phối task đa agent, dùng Kepler làm runtime cho Task, Session, Action và Resource. Framework nhận raw ticket, chạy BA gate, điều phối batch 3–6 agent, gom report, retry/repair, integrate, verify và giữ evidence.
 
-Kepler là execution runtime. MienCuong là orchestration layer. Không xây lại session runtime, worktree manager hoặc transcript.
+Kepler là execution runtime. MienCuong điều phối trên checkout hiện tại của Task. Kepler hoặc người dùng quản lý checkout đó.
 
 ## Project và stack
 
@@ -19,7 +19,7 @@ Stack:
 - SQLite persistent state
 - YAML workflow
 - Zod hoặc JSON Schema
-- Git worktree
+- Git checkout hiện tại của Task
 - CLI bằng Commander hoặc tương đương
 - JSON structured logging
 - Node test runner hoặc Vitest
@@ -45,7 +45,44 @@ Raw Ticket -> BA Agent -> Task Contract -> Readiness Gate
                     Final Verify -> DONE
 ```
 
-Mỗi agent sửa code dùng worktree riêng. Tester/reviewer mặc định chỉ đọc. Integrator là agent duy nhất được merge hoặc hợp nhất thay đổi.
+Mọi agent dùng cùng checkout của Task. Checkout có thể là worktree có sẵn hoặc thư mục repository trên nhánh gốc. Các bước ghi và mở Unity chạy tuần tự; các bước chỉ đọc có thể chạy song song khi không xung đột lock. Integrator hoàn thiện thay đổi trên chính checkout đó.
+
+## Workspace contract
+
+Controller phát hiện checkout từ môi trường làm việc hiện tại của Task:
+
+```bash
+git rev-parse --show-toplevel
+git branch --show-current
+git status --short
+```
+
+Lưu vào task state:
+
+```json
+{
+  "workspace": {
+    "path": "/path/to/current/checkout",
+    "branch": "feature/ui-task",
+    "mode": "worktree|root-branch",
+    "managed_by": "kepler|user"
+  }
+}
+```
+
+`mode` và `managed_by` dùng để audit. Thay đổi file và commit không làm đổi workspace contract. Chỉ định cùng `workspace.path` cho mọi session; không tự tìm hoặc tạo checkout khác.
+
+Controller và các agent không được dùng `git worktree add`, `git worktree remove`, `git checkout`, `git switch` hoặc `git branch -D`. Mọi thao tác tạo, chuyển hoặc dọn checkout/branch thuộc Kepler hoặc người dùng.
+
+Trước mỗi agent, preflight kiểm tra path còn tồn tại, Git root và branch khớp task state, session đang ở đúng checkout và các lock cần thiết còn trống. Nếu checkout hoặc branch đổi, ghi `status = BLOCKED` và `reason = WORKSPACE_CHANGED`; không tự chuyển lại. Nếu lock bận, hoãn agent đến khi được giải phóng.
+
+| Lock | Role và hành vi |
+| --- | --- |
+| `read` | BA, planner, reviewer, tester chỉ chạy lệnh đọc/kiểm thử không dùng Unity. Nhiều reader được chạy cùng lúc. |
+| `write` | Implementer, repairer, integrator. Giữ lock khi sửa checkout; không chạy cùng reader hay writer khác trên cùng path. |
+| `unity` | Tester hoặc bất kỳ agent nào mở Editor hoặc gọi Unity MCP. Giữ lock trong suốt thao tác; không chạy đồng thời với tác vụ ghi hoặc Unity khác trên checkout. |
+
+Ghi commit, diff và evidence của các bước ghi vào Task Resources. Lock chỉ điều phối các agent dùng cùng controller; preflight không ngăn người dùng hoặc công cụ bên ngoài thay đổi checkout.
 
 ## State machine
 
@@ -68,6 +105,7 @@ REVIEWING -> REPAIRING | INTEGRATING
 REPAIRING -> DISPATCHING
 INTEGRATING -> VERIFYING
 VERIFYING -> DONE | FAILED
+Task chưa terminal -> BLOCKED (WORKSPACE_CHANGED)
 ```
 
 Mọi transition ghi event với `task_id`, `from`, `to`, `reason`, `actor`, `timestamp`.
@@ -107,6 +145,8 @@ Contract phải có:
 
 BA phải trả `BLOCKED` nếu thiếu repository, target path, target Figma frame cho task UI, acceptance criteria, validation command hoặc required evidence. Không tự đoán input bắt buộc.
 
+`repository.base_branch` mô tả base của ticket nếu có. Dữ liệu quyết định checkout thực thi là workspace contract trong task state; `base_branch` không phải lệnh chuyển nhánh.
+
 ## Resources
 
 ```text
@@ -131,10 +171,11 @@ resources/
 
 - **BA:** chuẩn hóa ticket, scope, acceptance, validation; không sửa code.
 - **Planner:** đọc contract/repo, lập kế hoạch và chia scope; không sửa code.
-- **Implementer:** sửa phần được giao trong worktree riêng, chạy validation, ghi report.
+- **Implementer:** sửa phần được giao với write lock trên checkout đã ghim, chạy validation, ghi report.
 - **Tester:** chạy test/build/lint/Unity validation/screenshot; không sửa production code.
 - **Reviewer:** review diff độc lập, acceptance, scope và regression; không sửa code.
-- **Integrator:** đọc reports, merge, resolve conflict, final validation và evidence manifest.
+- **Repairer:** sửa các finding được giao với write lock trên cùng checkout, chạy lại validation.
+- **Integrator:** đọc reports, hoàn thiện thay đổi trên cùng checkout với write lock, chạy final validation và tạo evidence manifest.
 
 ## Agent report
 
@@ -187,7 +228,10 @@ intake:
 execution:
   max_agents: 6
   roles: [planner, implementer, tester, reviewer]
-  worktree_policy: isolated
+  workspace_policy: current_task_checkout
+  workspace_owner: kepler_or_user
+  create_worktrees: false
+  switch_branches: false
 integration:
   role: integrator
   requires: [all_required_reports, valid_evidence, no_high_findings]
@@ -209,11 +253,11 @@ Database: `state/loop.db`.
 
 Tạo các bảng `tasks`, `rounds`, `agent_runs`, `findings`, `evidence`, `events`.
 
-`tasks`: `id`, `title`, `status`, `current_round`, `created_at`, `updated_at`.
+`tasks`: `id`, `title`, `status`, `current_round`, `created_at`, `updated_at`. Workspace contract và workspace lock được lưu bền vững trong SQLite.
 
 `rounds`: `id`, `task_id`, `number`, `status`, `created_at`, `finished_at`, unique `(task_id, number)`.
 
-`agent_runs`: `id`, `task_id`, `round_id`, `agent_id`, `role`, `status`, `session_id`, `worktree_path`, `report_path`, `retry_count`, timestamps, unique `(round_id, agent_id)`.
+`agent_runs`: `id`, `task_id`, `round_id`, `agent_id`, `role`, `status`, `session_id`, `report_path`, `retry_count`, timestamps, unique `(round_id, agent_id)`. Workspace dùng chung lấy từ task state.
 
 `findings`: finding identity, task/round/run, severity, category, file, line, message, status.
 
@@ -230,6 +274,7 @@ Scheduler phải:
 - hỗ trợ 3–6 agent mỗi round;
 - không vượt concurrency limit;
 - không dispatch khi task chưa `READY`;
+- kiểm tra checkout thực tế của từng session và cấp lock theo role trước khi agent làm việc;
 - lưu `run_id` trước khi start;
 - không tạo duplicate run;
 - resume được run dở;
@@ -256,7 +301,7 @@ interface KeplerAdapter {
 
 Implement `ManualKeplerAdapter`, `FilesystemKeplerAdapter`, `MockKeplerAdapter`.
 
-Manual adapter sinh prompt, Custom Action instructions, worktree assignment và `kepler-dispatch.json`; không giả vờ gọi API.
+Manual adapter sinh prompt, Custom Action instructions, workspace contract và `kepler-dispatch.json`; không giả vờ gọi API.
 
 Mock adapter mô phỏng create, running, stopped, resumed, failed, report arrival và restart recovery để test state machine.
 
@@ -266,7 +311,7 @@ Kepler-native MVP:
 2. Attach ticket, workflow và repo.
 3. Chạy BA Custom Action.
 4. Xác nhận `READY`.
-5. Chạy Custom Actions cho 3–6 role.
+5. Chạy Custom Actions cho 3–6 role trên checkout hiện tại. Preflight và lock áp dụng cho từng phiên.
 6. Agent ghi report vào Resources.
 7. Controller gom report.
 8. Gửi repair prompt vào session liên quan.
@@ -275,7 +320,7 @@ Kepler-native MVP:
 
 ## Prompt contract
 
-Mỗi agent prompt phải nêu rõ role, task id, round, agent id, input cần đọc, scope được phép sửa, hành động bị cấm, report path, schema path và điều kiện hoàn tất.
+Mỗi agent prompt phải nêu rõ role, task id, round, agent id, workspace dùng chung, preflight và lock, input cần đọc, scope được phép sửa, hành động bị cấm, report path, schema path và điều kiện hoàn tất.
 
 Agent không được sửa `loop-state.json`, ngoài scope hoặc khai báo PASS khi thiếu evidence.
 
@@ -325,6 +370,9 @@ Unit tests:
 - idempotent dispatch;
 - evidence existence;
 - transaction rollback.
+- workspace discovery trên checkout gốc và worktree có sẵn;
+- path hoặc branch đổi -> `BLOCKED / WORKSPACE_CHANGED`;
+- read lock chạy song song, write và Unity lock loại trừ xung đột.
 
 Integration tests:
 
@@ -353,6 +401,7 @@ Integration tests:
 - Không duplicate dispatch.
 - README có hướng dẫn chạy.
 - Có sample ticket và sample workflow.
+- Root branch và worktree có sẵn dùng cùng quy trình; controller không thay đổi branch hoặc cấu trúc worktree.
 
 ## Non-goals của MVP
 
@@ -365,6 +414,7 @@ Integration tests:
 - Billing/cost optimizer.
 - Tự động merge production branch.
 - Tự quyết định khi requirement mơ hồ.
+- Worktree manager, provisioning, cleanup và worktree riêng cho từng agent.
 
 ## First implementation task
 
@@ -392,3 +442,14 @@ npm test
 ```
 
 Chưa implement Kepler API integration. Chỉ dùng MockKeplerAdapter sau khi core state và schemas hoạt động.
+
+Workspace discovery, guard và lock nằm trong `src/workspace/discovery.ts`, `src/workspace/guard.ts`, `src/workspace/locks.ts`. Kiểm tra bằng `tests/workspace-guard.test.ts`.
+
+## Kepler integration acceptance
+
+- **MVP-1:** Core orchestration runs through the mock adapter.
+- **MVP-2:** The CLI prepares Task Resources and dispatch instructions for Kepler.
+- **MVP-3:** A Controller session inside a Kepler Task accepts a ticket, passes the BA gate, and coordinates a batch of 3–6 real agents using Kepler's workspace MCP. Acceptance requires a live run with real session IDs and collected reports.
+- **MVP-4:** A direct adapter starts work from outside Kepler once a supported external interface is confirmed.
+
+File generation, mock dispatch, and a prepared Controller prompt do not satisfy the live-session acceptance criterion.

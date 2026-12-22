@@ -1,1 +1,1 @@
-console.log('MienCuong Kepler Loop controller skeleton');
+import './cli.js';

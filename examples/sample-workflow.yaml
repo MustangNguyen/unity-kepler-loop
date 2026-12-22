@@ -1,0 +1,23 @@
+name: ui-figma-batch-v1
+version: 1
+intake:
+  role: ba
+  blocking_on_missing_input: true
+execution:
+  max_agents: 6
+  roles: [planner, implementer, tester, reviewer]
+  workspace_policy: current_task_checkout
+  workspace_owner: kepler_or_user
+  create_worktrees: false
+  switch_branches: false
+integration:
+  role: integrator
+  requires: [all_required_reports, valid_evidence, no_high_findings]
+repair:
+  enabled: true
+  max_rounds: 2
+  strategy: affected_agents_only
+recovery:
+  resume_stopped_sessions: true
+  preserve_reports: true
+  idempotent_dispatch: true

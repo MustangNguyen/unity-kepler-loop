@@ -1,0 +1,55 @@
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { currentHead, gitRead, type Workspace } from './discovery.js';
+import type { LockMode } from './locks.js';
+
+export function digestFile(path: string) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+export function workspaceFingerprint(workspace: Workspace, targetPaths: string[]) {
+  const head = currentHead(workspace.path);
+  const hash = createHash('sha256');
+  hash.update(JSON.stringify([head, gitRead(workspace.path, 'status', '--short')]));
+  const args = ['--literal-pathspecs'];
+  const files = new Set([
+    ...gitRead(workspace.path, ...args, 'ls-files', '-mdo', '--exclude-standard', '-z', '--', ...targetPaths).split('\0'),
+    ...gitRead(workspace.path, ...args, 'diff', '--cached', '--name-only', '-z', '--', ...targetPaths).split('\0'),
+  ].filter(Boolean));
+  for (const file of [...files].sort()) {
+    const path = resolve(workspace.path, file);
+    let stat;
+    try { stat = lstatSync(path); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const content = stat?.isSymbolicLink() ? readlinkSync(path) : stat?.isFile() ? digestFile(path) : null;
+    hash.update(JSON.stringify([file, stat?.mode, content]));
+  }
+  return hash.digest('hex');
+}
+
+export function recordWorkspaceEvidence(
+  workspace: Workspace, mode: LockMode, directory: string, agentId: string, targetPaths: string[], headBefore: string | null,
+  integrationReport?: string,
+) {
+  const head = currentHead(workspace.path);
+  const status = gitRead(workspace.path, 'status', '--short');
+  const file = resolve(directory, `${agentId}.workspace.json`);
+  mkdirSync(directory, { recursive: true });
+  const diff = mode !== 'read' && targetPaths.length ? resolve(directory, `${agentId}.diff`) : null;
+  if (diff) {
+    const args = ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv'];
+    const content = headBefore
+      ? gitRead(workspace.path, ...args, headBefore, '--', ...targetPaths)
+      : gitRead(workspace.path, ...args, '--cached', head ?? '--', ...(head ? ['--'] : []), ...targetPaths)
+        + gitRead(workspace.path, ...args, '--', ...targetPaths);
+    writeFileSync(diff, content);
+  }
+  const finalProof = integrationReport ? {
+    report_sha256: existsSync(integrationReport) ? digestFile(integrationReport) : null,
+    fingerprint: workspaceFingerprint(workspace, targetPaths),
+  } : {};
+  writeFileSync(file, JSON.stringify({ workspace, head_before: headBefore, head, status_short: status, diff, ...finalProof, captured_at: new Date().toISOString() }, null, 2));
+  return file;
+}
