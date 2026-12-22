@@ -1,0 +1,14 @@
+name: ui-figma-batch-v1
+phases:
+  - name: intake
+    role: ba
+  - name: execution
+    parallel:
+      - planner
+      - implementer
+      - tester
+      - reviewer
+  - name: integration
+    role: integrator
+retry:
+  max_rounds: 2
