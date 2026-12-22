@@ -12,7 +12,7 @@ import { recover } from './orchestration/recovery.js';
 import { makeAdapter } from './adapters/kepler.js';
 import { controllerCommand, writeControllerBootstrap } from './orchestration/controller-session.js';
 import type { AgentRole } from './domain/types.js';
-import { discoverWorkspace } from './workspace/discovery.js';
+import { currentHead, discoverWorkspace, gitRead } from './workspace/discovery.js';
 import { guardTaskWorkspace, storeWorkspace } from './workspace/guard.js';
 import { acquireWorkspaceLock, assertLockAvailable, getWorkspaceLock, lockModeFor, releaseWorkspaceLock } from './workspace/locks.js';
 import { recordWorkspaceEvidence } from './workspace/evidence.js';
@@ -87,8 +87,19 @@ async function main() {
       const lock = getWorkspaceLock(db, taskId, values.token);
       if (!lock) return print({ released: false });
       let evidence: string;
+      let violation: string | undefined;
       try {
         const workspace = guardTaskWorkspace(db, taskId, sessionPath);
+        if (lock.mode === 'read') {
+          const statusAfter = gitRead(workspace.path, 'status', '--porcelain=v1');
+          const headAfter = currentHead(workspace.path);
+          if (statusAfter !== lock.status_before || headAfter !== lock.head_before) {
+            violation = `Read-only agent changed checkout: ${lock.agent_id}`;
+            if (!['BLOCKED', 'FAILED', 'DONE', 'CANCELLED'].includes(task.status)) {
+              transitionTask(db, taskId, 'BLOCKED', 'ROLE_VIOLATION', 'controller');
+            }
+          }
+        }
         const contractPath = resolve(intake, 'task-contract.json');
         const contract = existsSync(contractPath) ? taskContractSchema.safeParse(json(contractPath)) : undefined;
         const directory = resolve(resources, 'evidence', `round-${String(lock.round).padStart(3, '0')}`);
@@ -99,7 +110,7 @@ async function main() {
       } finally {
         releaseWorkspaceLock(db, taskId, values.token);
       }
-      return print({ released: true, evidence });
+      return print({ released: true, evidence, ...(violation ? { violation } : {}) });
     }
     const workspace = guardTaskWorkspace(db, taskId, sessionPath);
     if (command === 'workspace-check' && !values.agent) return print({ workspace });

@@ -8,7 +8,7 @@ import { openDatabase } from '../src/state/database.js';
 import { createTask, getTask, transitionTask } from '../src/state/state-machine.js';
 import { discoverWorkspace } from '../src/workspace/discovery.js';
 import { guardTaskWorkspace, storeWorkspace } from '../src/workspace/guard.js';
-import { acquireWorkspaceLock, releaseWorkspaceLock } from '../src/workspace/locks.js';
+import { acquireWorkspaceLock, releaseWorkspaceLock, lockModeFor } from '../src/workspace/locks.js';
 
 function git(root: string, ...args: string[]) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8' });
@@ -80,4 +80,12 @@ test('paths must match and locks serialize writes and Unity across task IDs and 
   const writer = lock('two', 'd', 'write', root, second);
   assert.throws(() => lock('one', 'c', 'read'), /LOCK_BUSY/);
   assert.ok(releaseWorkspaceLock(second, 'two', writer.token));
+});
+
+test('read-only roles cannot be upgraded to a Unity lock', () => {
+  assert.equal(lockModeFor('ba', true), 'read');
+  assert.equal(lockModeFor('planner', true), 'read');
+  assert.equal(lockModeFor('reviewer', true), 'read');
+  assert.equal(lockModeFor('tester', false), 'unity');
+  assert.equal(lockModeFor('implementer', true), 'unity');
 });

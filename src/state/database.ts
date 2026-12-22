@@ -52,6 +52,10 @@ export function openDatabase(path = 'state/loop.db'): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS workspace_locks_path ON workspace_locks(path);
   `);
+  const lockColumns = db.prepare('PRAGMA table_info(workspace_locks)').all() as Array<{ name: string }>;
+  if (!lockColumns.some(column => column.name === 'status_before')) {
+    db.exec("ALTER TABLE workspace_locks ADD COLUMN status_before TEXT NOT NULL DEFAULT ''");
+  }
   return db;
 }
 

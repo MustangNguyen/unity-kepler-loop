@@ -96,6 +96,9 @@ export function collectReports(db: DatabaseSync, taskId: string, round: number, 
       catch { throw new Error(`Missing or invalid report: ${run.report_path}`); }
       const report = validateAgentReport(input, { taskId, round, agentId: run.agent_id, resourcesDir });
       if (report.role !== run.role) throw new Error(`Report role does not match the run: ${run.agent_id}`);
+      if (['ba', 'planner', 'tester', 'reviewer'].includes(run.role) && report.changed_files.length) {
+        throw new Error(`Read-only role reported changed files: ${run.agent_id}`);
+      }
       if (new Set(report.findings.map(finding => finding.id)).size !== report.findings.length) {
         throw new Error(`Duplicate finding ID in report: ${run.agent_id}`);
       }

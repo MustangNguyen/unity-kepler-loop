@@ -26,6 +26,9 @@ export function agentPrompt(input: StartActionInput): string {
   'Do no task work until you hold the returned lock token. If LOCK_BUSY, wait for the Controller; if WORKSPACE_CHANGED, stop.',
   `Read: ${resolve(resources, 'intake/task-contract.json')} and the repository README.`,
   `Scope: ${role === 'implementer' || role === 'integrator' ? 'edit only approved target paths in this checkout' : 'repository read-only; write only reports and evidence'}`,
+  ...(role === 'ba' || role === 'planner' || role === 'reviewer'
+    ? ['Hard role boundary: do not open Unity, call Unity MCP, or create/change/delete any scene, prefab, asset, script, or other checkout file.']
+    : []),
   'Never create, change or remove a worktree or branch, edit controller state or other agents’ reports, or claim PASS without evidence.',
   `Report: ${input.reportPath ?? resolve(resources, 'reports', 'round-' + String(round).padStart(3, '0'), agentId + '.json')}`,
   `Evidence: write under ${resolve(resources, 'evidence')} and use paths relative to ${resources} in your report.`,

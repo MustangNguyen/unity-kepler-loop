@@ -77,3 +77,18 @@ test('collection validates the whole round before writing and only accepts chang
   writeEvidenceManifest(db, 'ticket', 1, manifest);
   assert.notEqual(readFileSync(manifest, 'utf8'), original);
 });
+
+test('collection rejects checkout changes reported by a read-only role', t => {
+  const root = mkdtempSync(join(tmpdir(), 'kepler-read-only-'));
+  const db = openDatabase(':memory:');
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  const path = join(root, 'planner.json');
+  createTask(db, { id: 'ticket', title: 'Read-only guard' });
+  db.prepare('INSERT INTO rounds(id,task_id,number,status,created_at) VALUES (?,?,?,?,?)')
+    .run('ticket-round-1', 'ticket', 1, 'EXECUTING', '2026-01-01');
+  db.prepare(`INSERT INTO agent_runs(id,task_id,round_id,agent_id,role,status,report_path,session_id,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run('run-planner', 'ticket', 'ticket-round-1', 'planner', 'planner', 'RUNNING', path, 'session-planner', '2026-01-01', '2026-01-01');
+  writeFileSync(path, JSON.stringify({ ...report('planner', 'planner'), changed_files: ['Assets/_Game/_Scenes/Home.unity'] }));
+  assert.throws(() => collectReports(db, 'ticket', 1, root), /Read-only role reported changed files/);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM events WHERE event_type='REPORT_ACCEPTED'").get()?.n, 0);
+});

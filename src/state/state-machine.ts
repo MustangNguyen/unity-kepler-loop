@@ -57,7 +57,7 @@ export function transitionTask(db: DatabaseSync, id: string, to: TaskState, reas
   try {
     const task = getTask(db, id);
     if (!task) throw new Error(`Task not found: ${id}`);
-    const workspaceBlock = to === 'BLOCKED' && reason === 'WORKSPACE_CHANGED' && !TERMINAL_STATES.has(task.status);
+    const workspaceBlock = to === 'BLOCKED' && ['WORKSPACE_CHANGED', 'ROLE_VIOLATION'].includes(reason) && !TERMINAL_STATES.has(task.status);
     if (!workspaceBlock && !isValidTransition(task.status, to)) throw new Error(`Invalid transition: ${task.status} -> ${to}`);
     db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(to, now, id);
     appendEvent(db, id, 'STATE_TRANSITION', { from: task.status, to, reason, actor, timestamp: now });
