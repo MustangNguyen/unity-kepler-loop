@@ -20,6 +20,14 @@ function runsFor(db: DatabaseSync, roundId: string): Run[] {
     .all(roundId) as unknown as Run[];
 }
 
+function assertFreshSession(db: DatabaseSync, taskId: string, roundId: string, sessionId: string) {
+  const otherRound = db.prepare(`
+    SELECT r.number FROM agent_runs a JOIN rounds r ON r.id=a.round_id
+    WHERE a.task_id=? AND a.round_id<>? AND a.session_id=? LIMIT 1
+  `).get(taskId, roundId, sessionId);
+  if (otherRound) throw new Error(`Kepler session ${sessionId} belongs to round ${otherRound.number}. Start a fresh session for this round.`);
+}
+
 function write(db: DatabaseSync, action: () => void) {
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -68,6 +76,7 @@ export async function dispatch(db: DatabaseSync, adapter: KeplerAdapter, taskId:
       resourcesDir, reportPath: run.report_path, workspace, controllerCommand,
     });
     write(db, () => {
+      if (session.status !== 'prepared') assertFreshSession(db, taskId, roundId, session.id);
       db.prepare('UPDATE agent_runs SET status=?,session_id=?,updated_at=? WHERE id=? AND status=\'QUEUED\'')
         .run(session.status.toUpperCase(), session.status === 'prepared' ? null : session.id, new Date().toISOString(), run.id);
     });
@@ -90,6 +99,7 @@ export function recordKeplerSessions(db: DatabaseSync, taskId: string, round: nu
   }
   if (task.status === 'DISPATCHING' || task.status === 'INTEGRATING') {
     write(db, () => {
+      for (const sessionId of Object.values(sessions)) assertFreshSession(db, taskId, `${taskId}-round-${round}`, sessionId);
       for (const run of runs) {
         db.prepare("UPDATE agent_runs SET status='RUNNING',session_id=?,updated_at=? WHERE id=? AND status='PREPARED'")
           .run(sessions[run.agent_id], new Date().toISOString(), run.id);
