@@ -30,6 +30,7 @@ export function agentPrompt(input: StartActionInput): string {
     ? ['Hard role boundary: do not open Unity, call Unity MCP, or create/change/delete any scene, prefab, asset, script, or other checkout file.']
     : []),
   'Never create, change or remove a worktree or branch, edit controller state or other agents’ reports, or claim PASS without evidence.',
+  ...(role === 'implementer' || role === 'integrator' ? ['Figma asset gate: before any asset download/import, run kepler-loop asset-resolve for the node. Reuse MATCH only. NOT_FOUND may import once, then index and record provenance. AMBIGUOUS or ERROR is BLOCKED. Never call an importer directly to bypass this gate.'] : []),
   `Report: ${input.reportPath ?? resolve(resources, 'reports', 'round-' + String(round).padStart(3, '0'), agentId + '.json')}`,
   `Evidence: write under ${resolve(resources, 'evidence')} and use paths relative to ${resources} in your report.`,
   `Schema: ${reportSchemaPath}`,
