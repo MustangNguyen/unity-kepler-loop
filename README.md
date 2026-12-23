@@ -36,3 +36,23 @@ Each execution, repair and integration round starts fresh agent sessions. Agents
 Controller recovery reads persisted phase and session IDs for the current round. Use those IDs to reconcile in Kepler; it does not mark sessions stale solely because the process restarted, release live locks, or start replacement sessions on its own.
 
 The full CLI workflow is covered by local tests with simulated Kepler session receipts. Try [the sample ticket](examples/sample-ticket.md) from an existing checkout in Kepler. A live run starting real sessions is still required to accept MVP-3; the one manual Start in Kepler remains necessary.
+
+## Figma asset resolver
+
+Build the per-repository Unity asset index before UI work:
+
+```bash
+kepler-loop asset-index build --project PROJECT_PATH --controller-root CONTROLLER_ROOT
+kepler-loop asset-index status --project PROJECT_PATH --controller-root CONTROLLER_ROOT
+```
+
+Resolve a Figma file response before importing it. `MATCH` reuses the indexed Unity asset. `NOT_FOUND` permits a new import. `AMBIGUOUS` and `ERROR` block the task:
+
+```bash
+kepler-loop asset-resolve --task TASK_ID --project PROJECT_PATH \
+  --controller-root CONTROLLER_ROOT --file ./figma-node.png \
+  --node 12:34 --file-key FILE_KEY --revision REVISION
+kepler-loop asset-audit --project PROJECT_PATH --controller-root CONTROLLER_ROOT
+```
+
+The index uses byte SHA-256, normalized RGBA/SVG fingerprints, deterministic pixel comparison at `0.9995`, candidate keys, incremental mtime/size caching, and atomic registry writes under `state/projects/<repo-id>/`.
