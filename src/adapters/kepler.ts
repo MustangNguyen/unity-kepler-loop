@@ -24,13 +24,14 @@ export function agentPrompt(input: StartActionInput): string {
   `Workspace: ${workspace?.path ?? '(mock)'} | Branch: ${workspace?.branch ?? '(mock)'}`,
   `Preflight: from your actual Kepler session working directory run ${command} agent-lock ${suffix}. Do not cd to make this check pass.`,
   'Do no task work until you hold the returned lock token. If LOCK_BUSY, wait for the Controller; if WORKSPACE_CHANGED, stop.',
-  `Read: ${resolve(resources, 'intake/task-contract.json')} and the repository README.`,
+  `Read: ${resolve(resources, 'intake/task-contract.json')}, ${resolve(resources, 'intake/requirement-contract.json')}, and the repository README.`,
   `Scope: ${role === 'implementer' || role === 'integrator' ? 'edit only approved target paths in this checkout' : 'repository read-only; write only reports and evidence'}`,
   ...(role === 'ba' || role === 'planner' || role === 'reviewer'
     ? ['Hard role boundary: do not open Unity, call Unity MCP, or create/change/delete any scene, prefab, asset, script, or other checkout file.']
     : []),
   'Never create, change or remove a worktree or branch, edit controller state or other agents’ reports, or claim PASS without evidence.',
   ...(role === 'implementer' || role === 'integrator' ? ['Figma asset gate: before any asset download/import, run kepler-loop asset-resolve for the node. Reuse MATCH only. NOT_FOUND may import once, then index and record provenance. AMBIGUOUS or ERROR is BLOCKED. Never call an importer directly to bypass this gate.'] : []),
+  ...(role === 'ba' ? ['BA gate: own clarification-log.json and requirement-contract.json. Ask the user for behavior decisions. Never invent Figma URLs, frame IDs, node IDs, or asset choices.'] : []),
   `Report: ${input.reportPath ?? resolve(resources, 'reports', 'round-' + String(round).padStart(3, '0'), agentId + '.json')}`,
   `Evidence: write under ${resolve(resources, 'evidence')} and use paths relative to ${resources} in your report.`,
   `Schema: ${reportSchemaPath}`,

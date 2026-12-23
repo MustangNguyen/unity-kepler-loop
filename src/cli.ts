@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { evaluateReadiness, taskContractSchema, taskIdSchema } from './validation/schemas.js';
+import { evaluateReadiness, figmaResourceManifestSchema, taskContractSchema, taskIdSchema } from './validation/schemas.js';
+import { resolveFigmaResources } from './resources/figma-resolver.js';
 import { createTask, getTask, transitionTask } from './state/state-machine.js';
 import { openDatabase } from './state/database.js';
 import { dispatch, recordKeplerSessions } from './orchestration/scheduler.js';
@@ -20,7 +21,7 @@ import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset,
 import { readFileSync as readBytes } from 'node:fs';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
-const commands = 'init|intake|controller|workspace-check|agent-lock|agent-unlock|validate-task|dispatch|record-sessions|collect|verdict|repair|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit';
+const commands = 'init|intake|controller|workspace-check|agent-lock|agent-unlock|validate-task|resource-resolve|dispatch|record-sessions|collect|verdict|repair|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -30,7 +31,7 @@ async function main() {
       adapter: { type: 'string' }, ticket: { type: 'string' }, round: { type: 'string' },
       ui: { type: 'boolean' }, help: { type: 'boolean' },
       'controller-root': { type: 'string' }, project: { type: 'string' }, file: { type: 'string' }, task: { type: 'string' }, node: { type: 'string' }, 'file-key': { type: 'string' }, revision: { type: 'string' }, 'workspace-owner': { type: 'string' },
-      agent: { type: 'string' }, token: { type: 'string' }, unity: { type: 'boolean' },
+      agent: { type: 'string' }, token: { type: 'string' }, unity: { type: 'boolean' }, catalog: { type: 'string' }, 'mcp-server': { type: 'string' }, 'access-scope': { type: 'string' },
     },
   });
   const usage = `Usage: kepler-loop <${commands}> [args] [--adapter mock|manual|kepler]`;
@@ -73,6 +74,19 @@ async function main() {
     const result = resolveAsset({ bytes: readBytes(resolve(file)), fileName: file, figma_node_id: values.node as string | undefined }, loadAssetIndex(idxPath), projectRoot);
     if (values['file-key'] && values.revision && values.node) recordNodeMapping(resolve(stateRoot, 'state/projects', projectId), String(values['file-key']), String(values.revision), result);
     console.log(JSON.stringify(result)); if (result.status === 'ERROR' || result.status === 'AMBIGUOUS') process.exitCode = 2; return;
+  }
+  if (command === 'resource-resolve') {
+    const taskId = String(values.task ?? first ?? '');
+    if (!taskId) throw new Error('Task ID is required.');
+    const resourcesDir = resolve(stateRoot, 'resources', 'tasks', taskId);
+    const requirementPath = resolve(resourcesDir, 'intake/requirement-contract.json');
+    if (!existsSync(requirementPath)) throw new Error(`Requirement contract not found: ${requirementPath}`);
+    const requirement = JSON.parse(readFileSync(requirementPath, 'utf8')) as { design_reference: { required: boolean; figma_hints: any } };
+    const catalog = values.catalog ? JSON.parse(readFileSync(resolve(String(values.catalog)), 'utf8')) : undefined;
+    const result = resolveFigmaResources({ task_id: taskId, project_id: String(values.project ?? ''), mcp: { server: values['mcp-server'] as string | undefined, required: requirement.design_reference.required, access_scope: values['access-scope'] as string | undefined }, hints: requirement.design_reference.figma_hints }, catalog);
+    mkdirSync(resolve(resourcesDir, 'intake'), { recursive: true });
+    writeFileSync(resolve(resourcesDir, 'intake/figma-resource-manifest.json'), JSON.stringify(result, null, 2));
+    console.log(JSON.stringify(result)); if (result.status === 'BLOCKED' || result.status === 'AMBIGUOUS') process.exitCode = 2; return;
   }
 
   if (values.help) return console.log(usage);
@@ -181,6 +195,20 @@ async function main() {
       let result = evaluateReadiness(input, {
         taskId, ui: mode === 'ui' || !!values.ui || !!(input as { figma?: { url?: string } } | undefined)?.figma?.url,
       });
+      if (result.readiness === 'READY' && input && typeof input === 'object' && 'design_reference' in (input as object)) {
+        const contract = input as { design_reference?: { required?: boolean } };
+        const manifestPath = resolve(intake, 'figma-resource-manifest.json');
+        const manifest = existsSync(manifestPath) ? figmaResourceManifestSchema.safeParse(json(manifestPath)) : undefined;
+        const manifestData = manifest && manifest.success ? manifest.data : undefined;
+        if (!manifestData && contract.design_reference?.required) {
+          result = { readiness: 'BLOCKED', blocking_questions: ['RESOURCE_BLOCKED: Figma resource manifest is missing or invalid.'] };
+        } else if (contract.design_reference?.required && manifestData && manifestData.status !== 'RESOLVED') {
+          const reason = manifestData.status === 'AMBIGUOUS' ? 'AMBIGUOUS' : 'RESOURCE_BLOCKED';
+          result = { readiness: 'BLOCKED', blocking_questions: [`${reason}: Figma resources are not resolved.`] };
+        } else if (!contract.design_reference?.required && manifestData && manifestData.status !== 'NOT_REQUIRED') {
+          result = { readiness: 'BLOCKED', blocking_questions: ['RESOURCE_BLOCKED: Non-Figma task requires a NOT_REQUIRED manifest.'] };
+        }
+      }
       if (result.readiness === 'READY') {
         const contract = taskContractSchema.parse(input);
         const path = resolve(workspace.path, contract.repository.path);
@@ -197,10 +225,15 @@ async function main() {
           }
         }
       }
-      if (task.status === 'INTAKE' || (task.status === 'BLOCKED' && result.readiness === 'READY')) {
+      if (task.status === 'INTAKE' || ['RESOURCE_BLOCKED', 'AMBIGUOUS', 'NEEDS_CLARIFICATION'].includes(task.status) || (task.status === 'BLOCKED' && result.readiness === 'READY')) {
         transitionTask(db, taskId, 'BA_ANALYZING', 'contract review started', 'ba');
       }
-      if (getTask(db, taskId)?.status === 'BA_ANALYZING') transitionTask(db, taskId, result.readiness, 'readiness gate', 'ba');
+      if (getTask(db, taskId)?.status === 'BA_ANALYZING') {
+        const gateState = result.readiness === 'READY' ? 'READY'
+          : result.blocking_questions.some(question => question.startsWith('AMBIGUOUS:')) ? 'AMBIGUOUS'
+            : result.blocking_questions.some(question => question.startsWith('RESOURCE_BLOCKED:')) ? 'RESOURCE_BLOCKED' : 'BLOCKED';
+        transitionTask(db, taskId, gateState, gateState === 'READY' ? 'readiness gate' : gateState, 'ba');
+      }
       if (task.status === 'READY' && result.readiness !== 'READY') throw new Error('Cannot replace an approved contract with a blocked contract.');
       mkdirSync(intake, { recursive: true });
       writeFileSync(resolve(intake, 'readiness.json'), JSON.stringify(result, null, 2));
