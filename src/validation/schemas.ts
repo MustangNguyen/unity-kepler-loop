@@ -11,6 +11,81 @@ const positive = z.int().positive();
 
 export const taskIdSchema = z.string().regex(/^[a-zA-Z0-9_-]+$/, 'Invalid task ID');
 
+export const clarificationQuestionSchema = z.strictObject({
+  id: nonempty,
+  question: nonempty,
+  answer: nonempty,
+  source: z.literal('user'),
+  resolved_at: z.iso.datetime({ offset: true }),
+});
+
+export const clarificationLogSchema = z.strictObject({
+  task_id: taskIdSchema,
+  status: z.enum(['RESOLVED', 'NEEDS_CLARIFICATION', 'BLOCKED']),
+  questions: z.array(clarificationQuestionSchema),
+});
+
+const designHintsSchema = z.strictObject({
+  file_url: z.url({ protocol: /^https?$/ }).nullable(),
+  file_name: nonempty.nullable(),
+  frame_names: z.array(nonempty),
+  node_names: z.array(nonempty),
+  descriptions: z.array(nonempty),
+  reference_images: z.array(nonempty),
+});
+
+export const designReferenceSchema = z.strictObject({
+  required: z.boolean(),
+  figma_hints: designHintsSchema,
+});
+
+export const requirementContractSchema = z.strictObject({
+  task_id: taskIdSchema,
+  title: nonempty,
+  objective: nonempty,
+  priority: z.enum(['low', 'medium', 'high', 'critical']),
+  deadline: nonempty.nullable(),
+  scope: z.array(nonempty),
+  out_of_scope: z.array(nonempty),
+  acceptance_criteria: z.array(z.strictObject({
+    id: nonempty, description: nonempty, verification: nonempty, required: z.boolean(),
+  })),
+  validation_commands: z.array(z.strictObject({
+    name: nonempty, command: nonempty, timeout_seconds: positive,
+  })),
+  required_evidence: z.array(nonempty),
+  design_reference: designReferenceSchema,
+  readiness: z.enum(['READY', 'BLOCKED', 'NEEDS_CLARIFICATION']),
+});
+
+const manifestFileSchema = z.strictObject({
+  file_key: nonempty,
+  url: z.url({ protocol: /^https?$/ }),
+  revision: nonempty,
+  access_verified: z.boolean(),
+});
+
+const manifestFrameSchema = z.strictObject({
+  name: nonempty, node_id: nonempty, file_key: nonempty,
+  match_method: nonempty, confidence: z.number().min(0).max(1),
+});
+
+const manifestNodeSchema = z.strictObject({
+  name: nonempty, node_id: nonempty, file_key: nonempty, type: nonempty, parent_frame: nonempty,
+});
+
+export const figmaResourceManifestSchema = z.strictObject({
+  schema_version: z.literal(1),
+  task_id: taskIdSchema,
+  status: z.enum(['NOT_REQUIRED', 'PENDING', 'RESOLVED', 'AMBIGUOUS', 'BLOCKED']),
+  mcp_server: nonempty.nullable(),
+  figma_files: z.array(manifestFileSchema),
+  frames: z.array(manifestFrameSchema),
+  nodes: z.array(manifestNodeSchema),
+  candidates: z.array(z.record(z.string(), z.unknown())),
+  input_hash: nonempty.optional(),
+});
+
 export const taskContractSchema = z.strictObject({
   task_id: taskIdSchema,
   title: nonempty,
@@ -24,8 +99,13 @@ export const taskContractSchema = z.strictObject({
   }),
   figma: z.strictObject({
     url: z.url({ protocol: /^https?$/ }).nullable(),
+    file_key: nonempty.nullable().optional(),
+    revision: nonempty.nullable().optional(),
+    resource_manifest: nonempty.optional(),
     frames: z.array(z.strictObject({ name: nonempty, node_id: nonempty, viewport: nonempty.nullable() })),
   }),
+  design_reference: designReferenceSchema.optional(),
+  resource_manifest: nonempty.optional(),
   scope: z.array(nonempty),
   out_of_scope: z.array(nonempty),
   acceptance_criteria: z.array(z.strictObject({
@@ -77,6 +157,38 @@ export const agentReportSchema = z.strictObject({
 
 export type TaskContract = z.infer<typeof taskContractSchema>;
 export type AgentReport = z.infer<typeof agentReportSchema>;
+export type RequirementContract = z.infer<typeof requirementContractSchema>;
+export type FigmaResourceManifest = z.infer<typeof figmaResourceManifestSchema>;
+
+export const executionTaskContractSchema = taskContractSchema;
+
+export function mergeExecutionContract(requirement: RequirementContract, manifest: FigmaResourceManifest, repository: TaskContract['repository']): TaskContract {
+  if (requirement.readiness !== 'READY') throw new Error('Requirement contract is not READY.');
+  if (requirement.design_reference.required && manifest.status !== 'RESOLVED') {
+    throw new Error(`Figma resource manifest is ${manifest.status}; execution contract cannot be READY.`);
+  }
+  if (!requirement.design_reference.required && manifest.status !== 'NOT_REQUIRED') {
+    throw new Error('Non-Figma requirement must use a NOT_REQUIRED resource manifest.');
+  }
+  const firstFile = manifest.figma_files[0];
+  return {
+    task_id: requirement.task_id, title: requirement.title, objective: requirement.objective,
+    priority: requirement.priority, deadline: requirement.deadline, repository,
+    figma: {
+      url: firstFile?.url ?? null,
+      file_key: firstFile?.file_key ?? null,
+      revision: firstFile?.revision ?? null,
+      resource_manifest: 'resources/intake/figma-resource-manifest.json',
+      frames: manifest.frames.map(frame => ({ name: frame.name, node_id: frame.node_id, viewport: null })),
+    },
+    design_reference: requirement.design_reference,
+    resource_manifest: 'resources/intake/figma-resource-manifest.json',
+    scope: requirement.scope, out_of_scope: requirement.out_of_scope,
+    acceptance_criteria: requirement.acceptance_criteria,
+    validation_commands: requirement.validation_commands,
+    required_evidence: requirement.required_evidence, assumptions: [], blocking_questions: [], readiness: 'READY',
+  };
+}
 
 export function evaluateReadiness(input: unknown, options: { taskId: string; ui: boolean }) {
   const parsed = taskContractSchema.safeParse(input);
@@ -94,7 +206,8 @@ export function evaluateReadiness(input: unknown, options: { taskId: string; ui:
   if (!contract.repository.base_branch.trim()) questions.push('What is the repository base branch?');
   if (!contract.repository.target_paths.length) questions.push('Which repository paths are in scope?');
   if (!contract.scope.length) questions.push('What work is in scope?');
-  if (options.ui && (!contract.figma.url || !contract.figma.frames.length)) {
+  const legacyFigmaRequired = options.ui && !contract.design_reference;
+  if (legacyFigmaRequired && (!contract.figma.url || !contract.figma.frames.length)) {
     questions.push('Which Figma file and target frames should be used?');
   }
   if (!contract.acceptance_criteria.length) questions.push('What are the acceptance criteria?');
@@ -107,6 +220,19 @@ export function evaluateReadiness(input: unknown, options: { taskId: string; ui:
     readiness: questions.length ? 'BLOCKED' as const : 'READY' as const,
     blocking_questions: questions,
   };
+}
+
+export function evaluateRequirementReadiness(input: unknown, taskId: string) {
+  const parsed = requirementContractSchema.safeParse(input);
+  if (!parsed.success) return { readiness: 'NEEDS_CLARIFICATION' as const, blocking_questions: parsed.error.issues.map(issue => `${issue.path.join('.') || 'contract'}: ${issue.message}`) };
+  const contract = parsed.data;
+  const questions = contract.readiness === 'NEEDS_CLARIFICATION' ? ['The BA marked the requirement contract NEEDS_CLARIFICATION.'] : [];
+  if (contract.task_id !== taskId) questions.push('Contract task_id does not match this task.');
+  if (!contract.objective.trim()) questions.push('What is the objective?');
+  if (!contract.scope.length) questions.push('What work is in scope?');
+  if (!contract.acceptance_criteria.length) questions.push('What are the acceptance criteria?');
+  if (!contract.validation_commands.length) questions.push('Which commands verify the change?');
+  return { readiness: questions.length ? 'NEEDS_CLARIFICATION' as const : 'READY' as const, blocking_questions: questions };
 }
 
 export interface ReportContext {

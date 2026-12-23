@@ -11,11 +11,16 @@ export interface TaskRecord {
 }
 
 const transitions: Record<TaskState, readonly TaskState[]> = {
-  CREATED: ['INTAKE'], INTAKE: ['BA_ANALYZING'], BA_ANALYZING: ['BLOCKED', 'READY'],
+  CREATED: ['INTAKE'], INTAKE: ['BA_ANALYZING', 'BA_CLARIFICATION'],
+  BA_CLARIFICATION: ['NEEDS_CLARIFICATION', 'REQUIREMENTS_READY'],
+  NEEDS_CLARIFICATION: ['BA_CLARIFICATION'], REQUIREMENTS_READY: ['RESOURCE_RESOLUTION', 'READY'],
+  RESOURCE_RESOLUTION: ['RESOURCE_READY', 'RESOURCE_BLOCKED', 'AMBIGUOUS'],
+  RESOURCE_READY: ['READY'], RESOURCE_BLOCKED: ['RESOURCE_RESOLUTION', 'BA_ANALYZING'], AMBIGUOUS: ['RESOURCE_RESOLUTION', 'BA_ANALYZING'],
+  BA_ANALYZING: ['BLOCKED', 'READY', 'REQUIREMENTS_READY', 'RESOURCE_BLOCKED', 'AMBIGUOUS'],
   BLOCKED: ['BA_ANALYZING'], READY: ['DISPATCHING'], DISPATCHING: ['EXECUTING'],
   EXECUTING: ['COLLECTING'], COLLECTING: ['REVIEWING'], REVIEWING: ['REPAIRING', 'INTEGRATING', 'BLOCKED', 'FAILED'],
   REPAIRING: ['DISPATCHING'], INTEGRATING: ['VERIFYING'], VERIFYING: ['DONE', 'FAILED'],
-  DONE: [], FAILED: [], CANCELLED: [],
+  DONE: [], FAILED: [], CANCELLED: [], DISPATCHED: ['EXECUTING'],
 };
 
 function rowToTask(row: unknown): TaskRecord {
@@ -44,7 +49,7 @@ export function getTask(db: DatabaseSync, id: string): TaskRecord | undefined {
   const task = rowToTask(row);
   const workspace = db.prepare('SELECT path,branch,mode,managed_by FROM task_workspaces WHERE task_id=?').get(id);
   if (workspace) task.workspace = workspace as unknown as Workspace;
-  if (task.status === 'BLOCKED' || task.status === 'FAILED') {
+  if (['BLOCKED', 'FAILED', 'NEEDS_CLARIFICATION', 'RESOURCE_BLOCKED', 'AMBIGUOUS'].includes(task.status)) {
     const event = db.prepare("SELECT json_extract(payload, '$.reason') AS reason FROM events WHERE task_id=? AND event_type='STATE_TRANSITION' ORDER BY id DESC LIMIT 1").get(id);
     if (typeof event?.reason === 'string') task.reason = event.reason;
   }
