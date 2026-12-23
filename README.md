@@ -33,6 +33,19 @@ Task resources and workspace evidence live under `resources/tasks/TASK_ID/` in t
 
 Each execution, repair and integration round starts fresh agent sessions. Agents share the checkout and use only the task contract and relevant reports or evidence for handoff. The CLI rejects a session ID already assigned to another round of the task. The Controller session itself persists across rounds and only performs orchestration.
 
+## BA and Figma resource gates
+
+Controller bootstrap creates `intake/raw-ticket.md`, `clarification-log.json`, `requirement-contract.json`, `figma-resource-manifest.json`, and `task-contract.json`. BA owns clarification and requirements; it records user answers and may return `READY` before Figma resolution. Resource Resolver owns only the manifest and uses exact file/frame/node matches.
+
+Resolve a required Figma resource from an approved deterministic catalog:
+
+```bash
+kepler-loop resource-resolve TASK_ID --controller-root CONTROLLER_ROOT \
+  --catalog ./figma-catalog.json --mcp-server figma --access-scope project-approved-files
+```
+
+The manifest returns `RESOLVED`, `AMBIGUOUS`, `BLOCKED`, `PENDING`, or `NOT_REQUIRED`. `validate-task` and dispatch reject unresolved required resources. `RESOURCE_BLOCKED`, `AMBIGUOUS`, and `NEEDS_CLARIFICATION` remain distinct task reasons.
+
 Controller recovery reads persisted phase and session IDs for the current round. Use those IDs to reconcile in Kepler; it does not mark sessions stale solely because the process restarted, release live locks, or start replacement sessions on its own.
 
 The full CLI workflow is covered by local tests with simulated Kepler session receipts. Try [the sample ticket](examples/sample-ticket.md) from an existing checkout in Kepler. A live run starting real sessions is still required to accept MVP-3; the one manual Start in Kepler remains necessary.
