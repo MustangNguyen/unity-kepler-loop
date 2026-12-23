@@ -8,8 +8,6 @@ import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
 import { taskContractSchema, type TaskContract } from '../validation/schemas.js';
 import { calculateVerdict, collectReports, writeEvidenceManifest } from './verdict.js';
 
-export const MAX_REPAIR_ROUNDS = 2;
-
 export function assertNoAgentLocks(db: DatabaseSync, taskId: string) {
   if (db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? LIMIT 1').get(taskId)) {
     throw new Error('LOCK_BUSY: wait for all agents to release their locks.');
@@ -27,9 +25,6 @@ export function reviewBatch(db: DatabaseSync, taskId: string, round: number, res
   if (getTask(db, taskId)?.status === 'COLLECTING') transitionTask(db, taskId, 'REVIEWING', 'reports collected', 'controller');
   const verdict = calculateVerdict(reports);
   if (verdict.status === 'BLOCKED') transitionTask(db, taskId, 'BLOCKED', 'AGENT_BLOCKED', 'controller');
-  if (verdict.status === 'FAIL' && round > MAX_REPAIR_ROUNDS) {
-    transitionTask(db, taskId, 'FAILED', 'REPAIR_LIMIT_REACHED', 'controller');
-  }
   return { reports, verdict, task: getTask(db, taskId)! };
 }
 

@@ -28,7 +28,7 @@ export function currentHead(path: string): string | null {
 export function discoverWorkspace(cwd: string, owner: Workspace['managed_by']) {
   const path = realpathSync(gitRead(cwd, 'rev-parse', '--show-toplevel').trimEnd());
   const branch = gitRead(path, 'branch', '--show-current').trimEnd();
-  if (!branch) throw new Error('Current checkout has a detached HEAD; attach a named branch outside MienCuong first.');
+  if (!branch) throw new Error('Current checkout has a detached HEAD; attach a named branch outside Unity kepler loop first.');
   const gitDir = realpathSync(gitRead(path, 'rev-parse', '--absolute-git-dir').trimEnd());
   const commonDir = realpathSync(gitRead(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').trimEnd());
   const workspace: Workspace = { path, branch, mode: gitDir === commonDir ? 'root-branch' : 'worktree', managed_by: owner };

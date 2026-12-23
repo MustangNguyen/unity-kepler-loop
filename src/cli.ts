@@ -7,7 +7,7 @@ import { createTask, getTask, transitionTask } from './state/state-machine.js';
 import { openDatabase } from './state/database.js';
 import { dispatch, recordKeplerSessions } from './orchestration/scheduler.js';
 import { collectReports, calculateVerdict, writeEvidenceManifest } from './orchestration/verdict.js';
-import { approveContract, assertNoAgentLocks, contractFor, MAX_REPAIR_ROUNDS, reviewBatch, verifyIntegration } from './orchestration/finalize.js';
+import { approveContract, assertNoAgentLocks, contractFor, reviewBatch, verifyIntegration } from './orchestration/finalize.js';
 import { recover } from './orchestration/recovery.js';
 import { makeAdapter } from './adapters/kepler.js';
 import { controllerCommand, writeControllerBootstrap } from './orchestration/controller-session.js';
@@ -189,7 +189,6 @@ async function main() {
     }
     if (command === 'repair') {
       contractFor(db, resources, taskId);
-      if (round > MAX_REPAIR_ROUNDS) throw new Error('Repair limit reached.');
       const existing = db.prepare("SELECT id FROM rounds WHERE task_id=? AND number=?").get(taskId, round + 1);
       const previous = resolve(resources, 'reports', `round-${String(round).padStart(3, '0')}`);
       const instruction = `Repair only findings from round ${round}. Read the previous reports under ${previous}. Re-check the affected acceptance criteria. Report whether the findings were resolved.`;

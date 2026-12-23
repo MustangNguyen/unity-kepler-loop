@@ -66,7 +66,7 @@ export class ManualKeplerAdapter implements KeplerAdapter {
   const promptPath = resolve(dir, `${id}.prompt.md`);
   writeFileSync(promptPath, prompt);
   manifest.actions[input.agentId] = {
-   title: `MienCuong ${input.role} [${id}]`, available_on: 'Tasks',
+   title: `Unity kepler loop ${input.role} [${id}]`, available_on: 'Tasks',
    role: input.role, prompt, prompt_path: promptPath, report_path: input.reportPath,
    workspace: input.workspace, lock: lockModeFor(input.role),
   };

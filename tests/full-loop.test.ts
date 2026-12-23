@@ -112,8 +112,19 @@ test('failed review repairs affected roles, resumes across CLI processes, and ca
   assert.equal(f.fail('integrate', 'smoke').status, 1);
   const repair: Batch = f.exec('repair', 'smoke');
   assert.deepEqual(new Set(repair.runs.map(run => run.role)), new Set(['reviewer', 'implementer']));
+  const receipt = join(f.resources, `session-receipt-round-${repair.round}.json`);
+  const oldSession = `test-session-${batch.round}-${batch.runs[0].agent_id}`;
+  writeFileSync(receipt, JSON.stringify({
+    [repair.runs[0].agent_id]: 'fresh-repair-session',
+    [repair.runs[1].agent_id]: oldSession,
+  }));
+  const rejected = f.fail('record-sessions', 'smoke', '--round', '2');
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /belongs to round 1/);
   assert.deepEqual(f.exec('repair', 'smoke'), repair);
   f.confirm(repair);
+  const confirmed = f.exec('record-sessions', 'smoke', '--round', '2');
+  assert.ok(confirmed.runs.every((run: { status: string }) => run.status === 'RUNNING'));
   assert.equal(f.exec('recover', 'smoke').tasks[0].runs.length, 2);
   for (const run of repair.runs) f.report(repair, run);
   assert.equal(f.exec('collect', 'smoke', '--round', '2').verdict.status, 'PASS');
@@ -154,19 +165,20 @@ test('same Git status with changed bytes after integration cannot reach DONE', t
   assert.match(final.reason, /Checkout changed/);
 });
 
-test('two failed repairs exhaust the budget and cannot reach integration', t => {
+test('failed reviews can continue past three rounds until they pass', t => {
   const f = setup(t);
   let batch: Batch = f.exec('dispatch', 'smoke');
-  for (const expected of [1, 2, 3]) {
+  for (const expected of [1, 2, 3, 4]) {
     assert.equal(batch.round, expected);
     f.confirm(batch);
     for (const run of batch.runs) f.report(batch, run, run.role === 'implementer' ? { status: 'FAIL', next_action: 'REPAIR' } : {});
     assert.equal(f.exec('collect', 'smoke', '--round', String(batch.round)).verdict.status, 'FAIL');
-    if (expected < 3) {
+    if (expected < 4) {
       batch = f.exec('repair', 'smoke', '--round', String(batch.round));
       assert.deepEqual(batch.runs.map(run => run.role), ['implementer']);
     }
   }
-  assert.equal(f.exec('status', 'smoke').reason, 'REPAIR_LIMIT_REACHED');
-  assert.equal(f.fail('repair', 'smoke', '--round', '3').status, 1);
+  assert.equal(f.exec('status', 'smoke').status, 'REVIEWING');
+  const next = f.exec('repair', 'smoke', '--round', '4');
+  assert.equal(next.round, 5);
 });

@@ -1,10 +1,10 @@
-# MienCuong Kepler Task Loop Controller
+# Unity kepler loop Task Loop Controller
 
 ## Mục tiêu
 
 Xây dựng framework điều phối task đa agent, dùng Kepler làm runtime cho Task, Session, Action và Resource. Framework nhận raw ticket, chạy BA gate, điều phối batch 3–6 agent, gom report, retry/repair, integrate, verify và giữ evidence.
 
-Kepler là execution runtime. MienCuong điều phối trên checkout hiện tại của Task. Kepler hoặc người dùng quản lý checkout đó.
+Kepler là execution runtime. Unity kepler loop điều phối trên checkout hiện tại của Task. Kepler hoặc người dùng quản lý checkout đó.
 
 ## Project và stack
 
@@ -237,7 +237,6 @@ integration:
   requires: [all_required_reports, valid_evidence, no_high_findings]
 repair:
   enabled: true
-  max_rounds: 2
   strategy: affected_agents_only
 recovery:
   resume_stopped_sessions: true
@@ -245,7 +244,7 @@ recovery:
   idempotent_dispatch: true
 ```
 
-Default: `max_agents: 6`, `max_repair_rounds: 2`, `max_retries_per_agent: 2`, timeout 1800 seconds.
+Default: `max_agents: 6`, `max_retries_per_agent: 2`, timeout 1800 seconds. Repair rounds continue until the batch passes or reaches a terminal failure.
 
 ## SQLite
 
@@ -277,8 +276,10 @@ Scheduler phải:
 - kiểm tra checkout thực tế của từng session và cấp lock theo role trước khi agent làm việc;
 - lưu `run_id` trước khi start;
 - không tạo duplicate run;
-- resume được run dở;
-- repair chỉ agent liên quan finding.
+- tạo session mới cho mỗi agent ở mỗi round, kể cả repair và integration;
+- chỉ resume session của đúng run đang dở trong round hiện tại;
+- từ chối ID session đã gắn với round khác của cùng task;
+- repair chỉ giao các vai trò liên quan đến finding; chuyển giao qua contract, checkout, report và evidence liên quan, không mang theo lịch sử chat.
 
 `dispatch` idempotent theo `(task_id, round, agent_id)`.
 
