@@ -7,6 +7,7 @@ import { appendEvent } from '../state/events.js';
 import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
 import { taskContractSchema, type TaskContract } from '../validation/schemas.js';
 import { calculateVerdict, collectReports, writeEvidenceManifest } from './verdict.js';
+import { projectIdFor, validateAssetProvenance } from '../assets-resolver.js';
 
 export function assertNoAgentLocks(db: DatabaseSync, taskId: string) {
   if (db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? LIMIT 1').get(taskId)) {
@@ -88,6 +89,8 @@ export function verifyIntegration(db: DatabaseSync, taskId: string, resources: s
       throw new Error('Integrator did not pass final validation.');
     }
     const contract = contractFor(db, resources, taskId);
+    const provenance = validateAssetProvenance(resolve(resources, '..', '..', '..', 'state', 'projects', projectIdFor(task.workspace?.path ?? contract.repository.path)), task.workspace?.path ?? contract.repository.path, taskId);
+    if (!provenance.valid) throw new Error(`Asset provenance validation failed: ${provenance.failures.join('; ')}`);
     const snapshotPath = resolve(resources, 'evidence', `round-${String(task.current_round).padStart(3, '0')}`, `${run.agent_id}.workspace.json`);
     const snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8'));
     if (!task.workspace || snapshot.workspace?.path !== task.workspace.path || snapshot.workspace?.branch !== task.workspace.branch ||
