@@ -21,7 +21,7 @@ import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset,
 import { readFileSync as readBytes } from 'node:fs';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
-const commands = 'init|intake|controller|workspace-check|agent-lock|agent-unlock|validate-task|resource-resolve|dispatch|record-sessions|collect|verdict|repair|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit';
+const commands = 'init|intake|controller|workspace-check|agent-lock|agent-unlock|validate-task|resource-resolve|dispatch|record-sessions|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -108,7 +108,7 @@ async function main() {
   const round = Number(values.round ?? second ?? 1);
   if (['dispatch', 'repair', 'record-sessions', 'collect', 'verdict', 'agent-lock', 'workspace-check'].includes(command) &&
       (!Number.isSafeInteger(round) || round < 1)) throw new Error('Round must be a positive integer.');
-  const adapter = ['dispatch', 'repair', 'integrate'].includes(command) ? makeAdapter(adapterName, resources) : undefined;
+  const adapter = ['dispatch', 'repair', 'retry-blocked', 'integrate'].includes(command) ? makeAdapter(adapterName, resources) : undefined;
   const database = resolve(stateRoot, 'state/loop.db');
   const db = openDatabase(database);
   try {
@@ -280,6 +280,18 @@ async function main() {
       if (failed.some(report => report.role === 'tester' || report.role === 'reviewer')) affected.add('implementer');
       if (task.status === 'REVIEWING') transitionTask(db, taskId, 'REPAIRING', 'failed reports require repair', 'controller');
       return await prepare(round + 1, [...affected], instruction);
+    }
+    if (command === 'retry-blocked') {
+      if (task.status !== 'BLOCKED' || task.reason !== 'AGENT_BLOCKED') {
+        throw new Error('retry-blocked requires task status BLOCKED with reason AGENT_BLOCKED.');
+      }
+      const blocked = db.prepare("SELECT role FROM agent_runs WHERE round_id=? AND status='BLOCKED' ORDER BY agent_id")
+        .all(`${taskId}-round-${task.current_round}`) as Array<{ role: AgentRole }>;
+      if (!blocked.length) throw new Error('No BLOCKED agent runs found for the current round.');
+      transitionTask(db, taskId, 'REPAIRING', 'retrying blocked agents after controller recovery', 'controller');
+      const affected = [...new Set(blocked.map(run => run.role))];
+      const instruction = `Retry only the previously blocked ${affected.join(', ')} checks from round ${task.current_round}. Controller storage is writable now. Read existing reports and complete missing validation/evidence. Do not redo implementation unless required by a concrete finding.`;
+      return await prepare(task.current_round + 1, affected, instruction);
     }
     if (command === 'integrate') {
       if (task.status === 'REVIEWING') {
