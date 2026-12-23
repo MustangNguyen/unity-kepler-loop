@@ -16,9 +16,11 @@ import { currentHead, discoverWorkspace, gitRead } from './workspace/discovery.j
 import { guardTaskWorkspace, storeWorkspace } from './workspace/guard.js';
 import { acquireWorkspaceLock, assertLockAvailable, getWorkspaceLock, lockModeFor, releaseWorkspaceLock } from './workspace/locks.js';
 import { recordWorkspaceEvidence } from './workspace/evidence.js';
+import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset, recordNodeMapping, validateAssetProvenance, importAssetThroughGate } from './assets-resolver.js';
+import { readFileSync as readBytes } from 'node:fs';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
-const commands = 'init|intake|controller|workspace-check|agent-lock|agent-unlock|validate-task|dispatch|record-sessions|collect|verdict|repair|integrate|verify|recover|export-evidence|status';
+const commands = 'init|intake|controller|workspace-check|agent-lock|agent-unlock|validate-task|dispatch|record-sessions|collect|verdict|repair|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -27,11 +29,52 @@ async function main() {
     allowPositionals: true, options: {
       adapter: { type: 'string' }, ticket: { type: 'string' }, round: { type: 'string' },
       ui: { type: 'boolean' }, help: { type: 'boolean' },
-      'controller-root': { type: 'string' }, 'workspace-owner': { type: 'string' },
+      'controller-root': { type: 'string' }, project: { type: 'string' }, file: { type: 'string' }, task: { type: 'string' }, node: { type: 'string' }, 'file-key': { type: 'string' }, revision: { type: 'string' }, 'workspace-owner': { type: 'string' },
       agent: { type: 'string' }, token: { type: 'string' }, unity: { type: 'boolean' },
     },
   });
   const usage = `Usage: kepler-loop <${commands}> [args] [--adapter mock|manual|kepler]`;
+  const stateRoot = resolve(values['controller-root'] ?? process.cwd());
+  if (command === 'asset-index') {
+    const sub = first;
+    if (sub === 'build') {
+      const projectRoot = resolve(values.project ?? process.cwd());
+      const projectId = values.project && !String(values.project).includes('/') ? String(values.project) : projectIdFor(projectRoot);
+      const idx = buildAssetIndex(projectRoot, projectId, stateRoot);
+      return console.log(JSON.stringify({ project_id: projectId, path: indexPath(stateRoot, projectId), assets: idx.assets.length }));
+    }
+    if (sub === 'status') {
+      const projectRoot = resolve(values.project ?? process.cwd());
+      const projectId = values.project && !String(values.project).includes('/') ? String(values.project) : projectIdFor(projectRoot);
+      const path = indexPath(stateRoot, projectId);
+      if (!existsSync(path)) throw new Error(`Asset index not found: ${path}`);
+      const idx = loadAssetIndex(path); return console.log(JSON.stringify({ project_id: idx.project_id, path, assets: idx.assets.length, generated_at: idx.generated_at }));
+    }
+    throw new Error('Usage: kepler-loop asset-index build|status --project PROJECT_ID|PATH');
+  }
+  if (command === 'asset-import') {
+    const file = values.file as string | undefined; if (!file) throw new Error('Provide --file PATH.');
+    const projectRoot = resolve(values.project ?? process.cwd()); const projectId = values.project && !String(values.project).includes('/') ? String(values.project) : projectIdFor(projectRoot);
+    const idxPath = indexPath(stateRoot, projectId); if (!existsSync(idxPath)) throw new Error(`Asset index not found: ${idxPath}. Run asset-index build first.`);
+    const result = importAssetThroughGate(file, projectRoot, loadAssetIndex(idxPath), { figma_node_id: values.node as string | undefined, fileKey: values['file-key'] as string | undefined, revision: values.revision as string | undefined, registryRoot: resolve(stateRoot, 'state/projects', projectId) });
+    console.log(JSON.stringify({ status: result.result.status, imported_path: result.imported_path, result: result.result })); if (result.result.status === 'AMBIGUOUS' || result.result.status === 'ERROR') process.exitCode = 2; return;
+  }
+  if (command === 'asset-audit') {
+    const projectRoot = resolve(values.project ?? process.cwd());
+    const projectId = values.project && !String(values.project).includes('/') ? String(values.project) : projectIdFor(projectRoot);
+    const result = validateAssetProvenance(resolve(stateRoot, 'state/projects', projectId), projectRoot, values.task as string | undefined);
+    console.log(JSON.stringify(result)); if (!result.valid) process.exitCode = 1; return;
+  }
+  if (command === 'asset-resolve') {
+    const taskId = String(values.task ?? first ?? ''); const file = values.file as string | undefined;
+    if (!file) throw new Error('Provide --file PATH.');
+    const projectRoot = resolve(values.project ?? process.cwd()); const projectId = values.project && !String(values.project).includes('/') ? String(values.project) : projectIdFor(projectRoot);
+    const idxPath = indexPath(stateRoot, projectId); if (!existsSync(idxPath)) throw new Error(`Asset index not found: ${idxPath}. Run asset-index build first.`);
+    const result = resolveAsset({ bytes: readBytes(resolve(file)), fileName: file, figma_node_id: values.node as string | undefined }, loadAssetIndex(idxPath), projectRoot);
+    if (values['file-key'] && values.revision && values.node) recordNodeMapping(resolve(stateRoot, 'state/projects', projectId), String(values['file-key']), String(values.revision), result);
+    console.log(JSON.stringify(result)); if (result.status === 'ERROR' || result.status === 'AMBIGUOUS') process.exitCode = 2; return;
+  }
+
   if (values.help) return console.log(usage);
   if (!command || !commands.split('|').includes(command)) throw new Error(usage);
   const isIntake = command === 'intake' || command === 'controller';
@@ -46,7 +89,6 @@ async function main() {
   if (!id && command !== 'init' && command !== 'recover') throw new Error('Task ID is required.');
   const adapterName = values.adapter ?? 'manual';
   const sessionPath = process.cwd();
-  const stateRoot = resolve(values['controller-root'] ?? sessionPath);
   const resources = resolve(stateRoot, 'resources', 'tasks', id ?? '');
   const intake = resolve(resources, 'intake');
   const round = Number(values.round ?? second ?? 1);
