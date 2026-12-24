@@ -39,12 +39,35 @@ const sha256 = (path: string) => createHash('sha256').update(readFileSync(path))
 const readJson = (path: string) => JSON.parse(readFileSync(path, 'utf8')) as any;
 const taskRoot = (stateRoot: string, taskId: string) => resolve(stateRoot, 'resources/tasks', taskId);
 
-function requiredCases(contract: TaskContract, root: string): VisualQaCase[] {
+export function requiredVisualQaCases(contract: TaskContract, root: string): VisualQaCase[] {
   const fromContract = contract.visual_qa?.cases ?? contract.visual_qa_cases;
   if (fromContract?.length) return fromContract;
   const path = resolve(root, 'intake/visual-qa-cases.json');
   const fromFile = existsSync(path) ? readJson(path) : [];
   return Array.isArray(fromFile) ? fromFile : [];
+}
+
+function requiredCases(contract: TaskContract, root: string): VisualQaCase[] {
+  return requiredVisualQaCases(contract, root);
+}
+
+export function validateVisualQaCaseArtifact(contract: TaskContract, root: string, requireFile = false) {
+  const path = resolve(root, 'intake/visual-qa-cases.json');
+  const required = visualQaRequired(contract, root);
+  const reasons: string[] = [];
+  if (!required) return { required, path, cases: [] as VisualQaCase[], reasons };
+  if (requireFile && !existsSync(path)) return { required, path, cases: [] as VisualQaCase[], reasons: ['visual-qa-cases.json is required when design_reference.required=true.'] };
+  let cases: VisualQaCase[] = [];
+  if (existsSync(path)) {
+    try {
+      const value = readJson(path);
+      if (!Array.isArray(value)) reasons.push('visual-qa-cases.json must contain a JSON array.');
+      else cases = value as VisualQaCase[];
+    } catch { reasons.push('visual-qa-cases.json is not valid JSON.'); }
+  }
+  const requiredCases = cases.filter(item => item.required !== false);
+  if (!requiredCases.length) reasons.push('No required visual QA cases found.');
+  return { required, path, cases, reasons };
 }
 function contractAt(stateRoot: string, taskId: string) {
   const path = resolve(taskRoot(stateRoot, taskId), 'intake/task-contract.json');

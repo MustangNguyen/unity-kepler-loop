@@ -8,6 +8,7 @@ import { implementationPlanSchema, type TaskContract, type ImplementationPlan } 
 import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
 import { contractDigest } from './finalize.js';
 import { calculateVerdict, readRunReport, resourceFile, type ReportRun } from './verdict.js';
+import { validateVisualQaCaseArtifact, visualQaRequired } from '../visual-qa.js';
 
 type Stage = 'PLAN' | 'IMPLEMENT' | 'QA' | 'COLLECT';
 type Gate = 'PLAN' | 'IMPLEMENT';
@@ -200,6 +201,10 @@ function validatePlan(c: Context, run: Run, entry: ReturnType<typeof readRunRepo
     throw new Error('Plan does not match task, round, Planner or approved contract.');
   }
   if (c.contract.design_reference?.required && !plan.references.length) throw new Error('Plan requires approved design references.');
+  if (visualQaRequired(c.contract, c.resources)) {
+    const qa = validateVisualQaCaseArtifact(c.contract, c.resources, true);
+    if (qa.reasons.length) throw new Error(`Planner must provide valid visual QA cases: ${qa.reasons.join(' ')}`);
+  }
   if (plan.target_paths.some(path => !inScope(path, c.contract.repository.target_paths))) throw new Error('Plan target is outside approved scope.');
   if (new Set(plan.checks.map(check => check.id)).size !== plan.checks.length) throw new Error('Duplicate check ID in plan.');
   if (!plan.checks.some(check => check.stage === 'self_check')) throw new Error('Plan requires at least one self-check.');

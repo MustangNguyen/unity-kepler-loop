@@ -20,7 +20,7 @@ import { acquireWorkspaceLock, assertLockAvailable, getWorkspaceLock, lockModeFo
 import { recordWorkspaceEvidence } from './workspace/evidence.js';
 import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset, recordNodeMapping, validateAssetProvenance, importAssetThroughGate } from './assets-resolver.js';
 import { readFileSync as readBytes } from 'node:fs';
-import { visualQaBatch, visualQaGate, visualQaPreflight, visualQaRequired, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
+import { validateVisualQaCaseArtifact, visualQaBatch, visualQaGate, visualQaPreflight, visualQaRequired, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
 const commands = 'init|intake|controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|visual-qa';
@@ -340,6 +340,17 @@ async function main() {
     const prepare = async (number: number, roster: AgentRole[], instruction?: string) => {
       const contract = roster.includes('integrator') || !stagedRound(number) ? undefined : handoffContext(number).contract;
       const controllerLocks = adapterName === 'manual' && isStagedWorkflow(db, taskId, number);
+      if (contract && visualQaRequired(contract, resources)) {
+        const launch = handoffLaunch(db, { taskId, round: number, resources, contract });
+        const stagedTester = isStagedWorkflow(db, taskId, number);
+        const startsTester = (stagedTester && launch.launchable.some(agent =>
+          db.prepare('SELECT 1 FROM agent_runs WHERE round_id=? AND agent_id=? AND role=\'tester\'').get(`${taskId}-round-${number}`, agent))) ||
+          (!stagedTester && roster.includes('tester'));
+        if (startsTester) {
+          const qa = validateVisualQaCaseArtifact(contract, resources, true);
+          if (qa.reasons.length) throw new Error(`Cannot start Tester: ${qa.reasons.join(' ')}`);
+        }
+      }
       const batch = await dispatch(db, adapter!, taskId, number, roster, resources, sessionPath, controllerCommand(stateRoot), instruction, contract, controllerLocks);
       const manifest = resolve(resources, 'manual', taskId, `round-${number}`, batch.stage
         ? `kepler-dispatch-${batch.stage.toLowerCase()}.json` : 'kepler-dispatch.json');
@@ -384,6 +395,15 @@ async function main() {
       const instruction = `Repair only findings from round ${round}. Read the previous reports under ${previous}. Re-check the affected acceptance criteria. Report whether the findings were resolved.`;
       if (existing && task.current_round === round + 1 && ['REPAIRING', 'DISPATCHING', 'EXECUTING'].includes(task.status)) {
         return print(await prepare(round + 1, [], instruction));
+      }
+      const blockedVisualQa = task.status === 'BLOCKED' && task.reason === 'AGENT_BLOCKED' && visualQaRequired(contract, resources)
+        ? validateVisualQaCaseArtifact(contract, resources, true) : undefined;
+      if (blockedVisualQa?.reasons.length === 0) {
+        assertNoAgentLocks(db, taskId);
+        const nextRound = task.current_round + 1;
+        transitionTask(db, taskId, 'REPAIRING', 'visual QA cases were supplied after an agent blocker', 'controller');
+        const batch = await prepare(nextRound, ['tester'], 'Visual QA cases are now available. Re-run preflight, capture runtime implementation screenshots, and complete every required comparison.');
+        return print(batch);
       }
       if (task.current_round !== round || !['REVIEWING', 'REPAIRING'].includes(task.status)) throw new Error('Review the current round before repair.');
       assertNoAgentLocks(db, taskId);

@@ -23,7 +23,7 @@ function visualQaInstructions(role: string, command: string, taskId: string, rou
  const byRole: Record<string, string[]> = {
   planner: [
    `Read the approved cases from the task contract or ${cases}.`,
-   `If neither defines cases, write the task's QA inputs to ${cases} as a JSON array. Each case needs case_id, figma_file_key, figma_revision, figma_node_id, reference_image, implementation_image, viewport { width, height, scale }, thresholds { max_difference, min_similarity }, and required. Use approved exports from the Figma resource manifest and agreed thresholds. Record how to reach each UI state in the plan. Surface missing inputs as BLOCKED.`,
+   `Create or update ${cases} as a JSON array before submitting the plan. Each case needs case_id, figma_file_key, figma_revision, figma_node_id, reference_image, implementation_image, viewport { width, height, scale }, thresholds { max_difference, min_similarity }, and required. Use approved exports from the Figma resource manifest and agreed thresholds. Record how to reach each UI state in the plan. Surface missing inputs as BLOCKED. Do not submit PASS while this file is missing, invalid, or has zero required cases.`,
   ],
   implementer: [
    'Use the approved references and viewports from the plan for your self-check. Tell the Tester how to reproduce each affected UI state in your handoff.',

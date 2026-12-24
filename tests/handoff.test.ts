@@ -112,6 +112,11 @@ function setup(t: TestContext, extraCheck = false, staged = true) {
       required: true,
     }] },
   });
+  file('intake/visual-qa-cases.json', [{
+    case_id: 'screen', figma_file_key: 'example', figma_revision: 'design-rev-1', figma_node_id: '1:2',
+    reference_image: 'evidence/screen-reference.png', implementation_image: 'evidence/screen-capture.png',
+    viewport: { width: 1080, height: 2160, scale: 1 }, thresholds: { max_difference: 0.02, min_similarity: 0.98 }, required: true,
+  }]);
   assert.equal(exec('validate-task', taskId, '--ui').readiness, 'READY');
   const db = openDatabase(database);
   let contractDigest: unknown;
@@ -166,6 +171,7 @@ test('required Visual QA blocks when no cases are configured', t => {
   const path = 'intake/task-contract.json';
   const contract = JSON.parse(readFileSync(join(f.resources, path), 'utf8'));
   f.file(path, { ...contract, visual_qa: { cases: [] } });
+  f.file('intake/visual-qa-cases.json', []);
   const status = f.exec('visual-qa', 'status', '--task', taskId, '--round', '1');
   assert.equal(status.status, 'BLOCKED');
   assert.match(status.blocking_reason, /No required visual QA cases/);
