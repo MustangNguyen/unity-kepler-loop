@@ -30,6 +30,17 @@ test('resource resolver resolves one exact file/frame/node and records revision'
   assert.equal(execution.figma.frames[0]?.node_id, '12:34');
 });
 
+test('resource resolver persists approved local Figma resources in the manifest', () => {
+  const manifest = resolveFigmaResources({ task_id: 'task-1', project_id: 'p', mcp: { required: true, server: 'figma', access_scope: 'approved' }, hints: requirement.design_reference.figma_hints }, {
+    files: [{ file_key: 'abc', url: 'https://www.figma.com/design/abc', name: 'Game UI', revision: 'rev-42', access_verified: true,
+      resources: [{ id: 'shop-reference', kind: 'image', path: 'resources/figma/shop.png', sha256: 'a'.repeat(64), frame_name: 'Shop' }],
+      frames: [{ name: 'Shop', node_id: '12:34', nodes: [{ name: 'Inventory Button', node_id: '12:56', type: 'INSTANCE', parent_frame: '12:34' }] }] }],
+  });
+  assert.equal(manifest.resources[0]?.path, 'resources/figma/shop.png');
+  assert.equal(manifest.resources[0]?.revision, 'rev-42');
+  assert.doesNotThrow(() => figmaResourceManifestSchema.parse(manifest));
+});
+
 test('ambiguous exact candidates are never auto-selected', () => {
   const manifest = resolveFigmaResources({ task_id: 'task-1', project_id: 'p', mcp: { required: true, server: 'figma', access_scope: 'approved' }, hints: requirement.design_reference.figma_hints }, {
     files: [

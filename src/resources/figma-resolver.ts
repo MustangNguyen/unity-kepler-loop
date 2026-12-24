@@ -3,7 +3,11 @@ import type { FigmaResourceManifest, RequirementContract } from '../validation/s
 
 export interface FigmaFileRecord {
   file_key: string; url: string; name: string; revision: string; access_verified: boolean;
-  frames: FigmaFrameRecord[];
+  frames: FigmaFrameRecord[]; resources?: FigmaResourceRecord[];
+}
+export interface FigmaResourceRecord {
+  id: string; kind: 'image' | 'json' | 'svg' | 'file'; path: string; sha256: string;
+  frame_name?: string; node_id?: string;
 }
 export interface FigmaFrameRecord {
   name: string; node_id: string; type?: string; hierarchy?: string[]; nodes?: FigmaNodeRecord[];
@@ -27,7 +31,7 @@ export function resolutionSessionKey(input: FigmaResolverInput): string {
 /** Resolve only exact deterministic matches from an approved catalog. */
 export function resolveFigmaResources(input: FigmaResolverInput, catalog?: FigmaCatalog): FigmaResourceManifest {
   const base = { schema_version: 1 as const, task_id: input.task_id, mcp_server: input.mcp.server ?? null,
-    figma_files: [], frames: [], nodes: [], candidates: [], input_hash: hash(input) };
+    figma_files: [], frames: [], nodes: [], resources: [], candidates: [], input_hash: hash(input) };
   if (!input.mcp.required) return { ...base, status: 'NOT_REQUIRED' };
   if (!input.mcp.server || !input.mcp.access_scope || !catalog) return { ...base, status: 'BLOCKED', candidates: [{ reason: 'MCP_ACCESS_UNAVAILABLE' }] };
   const files = input.hints.file_url
@@ -56,6 +60,7 @@ export function resolveFigmaResources(input: FigmaResolverInput, catalog?: Figma
     figma_files: [{ file_key: file.file_key, url: file.url, revision: file.revision, access_verified: true }],
     frames: frames.map(frame => ({ name: frame.name, node_id: frame.node_id, file_key: file.file_key, match_method: 'frame_name_and_hierarchy', confidence: 1 })),
     nodes: nodes.map(node => ({ name: node.name, node_id: node.node_id, file_key: file.file_key, type: node.type, parent_frame: node.parent_frame })),
+    resources: (file.resources ?? []).map(resource => ({ ...resource, file_key: file.file_key, revision: file.revision })),
   };
 }
 

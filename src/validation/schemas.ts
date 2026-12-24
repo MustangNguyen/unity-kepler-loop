@@ -90,6 +90,17 @@ const manifestNodeSchema = z.strictObject({
   name: nonempty, node_id: nonempty, file_key: nonempty, type: nonempty, parent_frame: nonempty,
 });
 
+const manifestResourceSchema = z.strictObject({
+  id: nonempty,
+  kind: z.enum(['image', 'json', 'svg', 'file']),
+  path: nonempty,
+  sha256: sha256,
+  file_key: nonempty,
+  revision: nonempty,
+  frame_name: nonempty.optional(),
+  node_id: nonempty.optional(),
+});
+
 export const figmaResourceManifestSchema = z.strictObject({
   schema_version: z.literal(1),
   task_id: taskIdSchema,
@@ -98,6 +109,7 @@ export const figmaResourceManifestSchema = z.strictObject({
   figma_files: z.array(manifestFileSchema),
   frames: z.array(manifestFrameSchema),
   nodes: z.array(manifestNodeSchema),
+  resources: z.array(manifestResourceSchema).default([]),
   candidates: z.array(z.record(z.string(), z.unknown())),
   input_hash: nonempty.optional(),
 });
