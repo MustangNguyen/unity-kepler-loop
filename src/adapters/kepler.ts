@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Workspace } from '../workspace/discovery.js';
+import { reportProtocolEnabled } from '../orchestration/report-protocol.js';
 import { lockModeFor } from '../workspace/locks.js';
 
 export interface CreateTaskInput { title: string; objective: string; repositoryPath: string; }
@@ -50,12 +51,16 @@ export function agentPrompt(input: StartActionInput): string {
  const command = input.controllerCommand ?? 'npm run dev --';
  const suffix = `${taskId} --round ${round} --agent ${agentId}`;
  const managed = input.lockOwner === 'controller';
+ const protocol = role !== 'ba' && reportProtocolEnabled(resources);
+ const report = input.reportPath ?? resolve(resources, 'reports', 'round-' + String(round).padStart(3, '0'), agentId + '.json');
+ const unlock = `Run ${command} agent-unlock ${taskId} --token <returned-token> from the same directory.`;
  return [
   `Role: ${role} | Task: ${taskId} | Round: ${round} | Agent: ${agentId}`,
   `Workspace: ${workspace?.path ?? '(mock)'} | Branch: ${workspace?.branch ?? '(mock)'}`,
   ...(managed ? [
     "Before any work, run git rev-parse --show-toplevel and git branch --show-current in your actual working directory. Do not cd to make a check pass.",
-    `End your first turn with a LEASE_READY report to the Controller containing task ${taskId}, round ${round}, agent ${agentId}, a freshly generated request UUID, the observed checkout and branch, and whether you need Unity. If checkout or branch differs from the assignment, report WORKSPACE_CHANGED and stop.`,
+    `End your first turn with a LEASE_READY message to the Controller containing task ${taskId}, round ${round}, agent ${agentId}, a freshly generated request UUID, the observed checkout and branch, and whether you need Unity. If checkout or branch differs from the assignment, report WORKSPACE_CHANGED and stop.`,
+    ...(protocol ? [`Send the complete LEASE_READY JSON using ${resolve(resources, 'workflow/lease-ready.json')}. Include your native session_id and created_at. Expect LEASE_GRANTED using ${resolve(resources, 'workflow/lease-granted.json')}.`] : []),
     'Start work only after a LEASE_GRANTED prompt from the Controller matching this slot and your newest request UUID. Recheck the checkout and branch and use a Unity grant before opening Unity or using Unity MCP. Treat a repeated grant with an already used token as a duplicate. Leave controller SQLite access to the Controller.',
   ] : [
     `From this session run ${command} storage-check ${taskId}. On CONTROLLER_STORAGE_READONLY, report BLOCKED with the command output and stop.`,
@@ -79,12 +84,25 @@ export function agentPrompt(input: StartActionInput): string {
     'Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to clarification-log.json, wait for user answers, record each answer with source: "user", then update the log before returning READY. Never return NEEDS_CLARIFICATION with questions: [].',
     'Never invent Figma URLs, frame IDs, node IDs, or asset choices. Resource Resolver owns Figma lookup after the requirement is READY.',
   ] : []),
-  `Report: ${input.reportPath ?? resolve(resources, 'reports', 'round-' + String(round).padStart(3, '0'), agentId + '.json')}`,
+  `Report artifact: ${report}`,
   `Evidence: write under ${resolve(resources, 'evidence')} and use paths relative to ${resources} in your report.`,
   `Schema: ${reportSchemaPath}`,
-  managed
-    ? 'When work ends, including failure, write the report and evidence, stop editing, release Unity if used, and end the turn with a LEASE_DONE report containing the grant token. Wait for a fresh grant before rework.'
-    : `When work ends (including failure), stop editing or close/release Unity, then run ${command} agent-unlock ${taskId} --token <returned-token> from the same directory.`,
+  ...(protocol ? [
+    `1. Run ${command} report-init ${suffix} --role ${role}.`,
+    `2. Write work artifacts under Resources. Register each with ${command} evidence-add ${suffix} --type <type> --path <path> --description <description>. Use log for command logs and visual QA report JSON.`,
+    `3. Fill in the report template at ${report}. The CLI fills evidence from staging. Use Resources-relative paths for result references. Start at revision 1 and increment after changing a finalized submission or getting a fresh lease.`,
+    ...(role === 'planner' && !input.manifestStage ? [
+      `Write your plan to ${report.replace(/\.json$/, '.plan.json')}, following ${resolve(resources, 'workflow/implementation-plan.schema.json')}. Register it as log evidence.`,
+    ] : []),
+    `4. Run ${command} report-check ${suffix}.`,
+    '5. Fix any report or evidence errors in this session and repeat the check.',
+    `6. Stop checkout edits and close Unity if used. Run ${command} report-finalize ${suffix}.`,
+    managed
+      ? `7. Send LEASE_DONE through the native inbox using ${resolve(resources, 'workflow/lease-done.json')}. Include the current token, session_id, unity_stopped=true, created_at and the returned report_path and report_sha256. If release returns REWORK, fix and resubmit in this session.`
+      : `7. ${unlock} If release returns REWORK, fix and resubmit in this session.`,
+  ] : [managed
+    ? 'When work ends, including failure, write the report and evidence, stop editing, release Unity if used, and end the turn with a LEASE_DONE message containing the grant token. Wait for a fresh grant before rework.'
+    : `When work ends (including failure), stop editing or close/release Unity, then run ${command} agent-unlock ${taskId} --token <returned-token> from the same directory.`]),
   `Instructions: ${input.prompt}`,
  ].join('\n');
 }

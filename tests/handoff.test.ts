@@ -19,7 +19,7 @@ const figmaUrl = 'https://www.figma.com/design/example';
 const prefab = 'src/Screen.prefab';
 const planFile = `reports/round-001/${planner}.plan.json`;
 
-function setup(t: TestContext, extraCheck = false, staged = true) {
+function setup(t: TestContext, extraCheck = false, staged = true, protocol = false) {
   const temp = mkdtempSync(join(tmpdir(), 'kepler-handoff-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const checkout = join(temp, 'checkout');
@@ -49,17 +49,30 @@ function setup(t: TestContext, extraCheck = false, staged = true) {
     return result;
   };
   const leases = new Map<string, { agent: string; round: string; session: string }>();
+  const message = (agent: string, round: string, session: string) => ({
+    protocol_version: 1, task_id: taskId, round: Number(round), agent_id: agent,
+    session_id: session, created_at: new Date().toISOString(),
+  });
   const lock = (agent: string, ...flags: string[]) => {
     const round = flags.includes('--round') ? flags[flags.indexOf('--round') + 1] : '1';
     const session = sessions.get(`${round}/${agent}`)!;
+    const request = randomUUID();
+    const ready = { ...message(agent, round, session), type: 'LEASE_READY', request_id: request,
+      checkout, branch: 'main', needs_unity: flags.includes('--unity') };
     const grant = exec('controller-lock', taskId, '--agent', agent, '--session', session, '--checkout', checkout,
-      '--branch', 'main', '--request', randomUUID(), ...flags);
+      '--branch', 'main', '--request', request, ...flags, ...(protocol ? ['--message', JSON.stringify(ready)] : []));
     leases.set(grant.token, { agent, round, session });
     return grant;
   };
-  const unlock = (token: string) => {
+  const releaseArgs = (token: string, finalized?: { report_path: string; report_sha256: string }) => {
     const { agent, round, session } = leases.get(token)!;
-    const result = exec('controller-unlock', taskId, '--token', token, '--agent', agent, '--round', round, '--session', session);
+    const done = { ...message(agent, round, session), type: 'LEASE_DONE', token, unity_stopped: true,
+      report_path: finalized?.report_path, report_sha256: finalized?.report_sha256 };
+    return ['controller-unlock', taskId, '--token', token, '--agent', agent, '--round', round, '--session', session,
+      ...(protocol ? ['--message', JSON.stringify(done)] : [])];
+  };
+  const unlock = (token: string, finalized?: { report_path: string; report_sha256: string }) => {
+    const result = exec(...releaseArgs(token, finalized));
     assert.equal(result.released, true);
     assert.equal(result.violation, undefined);
   };
@@ -68,7 +81,7 @@ function setup(t: TestContext, extraCheck = false, staged = true) {
       task_id: taskId, round, agent_id: agent, role,
       status: 'PASS', summary: 'Handoff smoke fixture', findings: [], evidence: [], commands: [],
       changed_files: [], next_action: 'DONE', commit: null, created_at: new Date().toISOString(),
-      ...overrides,
+      ...(protocol ? { protocol_version: 1, revision: 1 } as const : {}), ...overrides,
     } satisfies AgentReport);
   const handoff = (round = 1) => exec('handoff-check', taskId, '--round', String(round));
   const actions = (manifest: string): Record<string, { role: string; prompt: string }> =>
@@ -81,7 +94,7 @@ function setup(t: TestContext, extraCheck = false, staged = true) {
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial UI'], options);
   const ticket = join(temp, 'ticket.md');
   writeFileSync(ticket, '# Update UI through the existing entry point\n');
-  const bootstrap = exec('controller', taskId, '--ticket', ticket, ...(staged ? ['--ui'] : []));
+  const bootstrap = exec('controller', taskId, '--ticket', ticket, ...(staged ? ['--ui'] : []), ...(protocol ? ['--report-protocol'] : []));
   if (staged) assert.match(readFileSync(bootstrap.controller_prompt, 'utf8'), /handoff-check/);
 
   file('intake/figma-resource-manifest.json', {
@@ -163,7 +176,15 @@ function setup(t: TestContext, extraCheck = false, staged = true) {
       outputs: { diff_image: `${visual}/diff.png`, heatmap: `${visual}/heatmap.png` },
     });
   }
-  return { checkout, resources, file, exec, reject, receipt, lock, unlock, report, handoff, actions, submitPlan, submitSelfCheck, submitVisualQa };
+  const rework = (...args: string[]) => {
+    const result = spawnSync(process.execPath, [...cli, ...args], options);
+    assert.equal(result.status, 1, result.stdout || result.stderr);
+    const response = JSON.parse(result.stdout);
+    assert.equal(response.status, 'REWORK');
+    assert.equal(response.next_action, 'FIX_REPORT_IN_CURRENT_SESSION');
+    return response.errors[0];
+  };
+  return { checkout, resources, file, exec, reject, rework, releaseArgs, receipt, lock, unlock, report, handoff, actions, submitPlan, submitSelfCheck, submitVisualQa };
 }
 
 test('required Visual QA blocks when no cases are configured', t => {
@@ -440,4 +461,85 @@ test('repair inherits the accepted plan, rechecks before opening the affected te
   const verdict = f.exec('collect', taskId, '--round', '2');
   assert.equal(verdict.collected, 2);
   assert.equal(verdict.verdict.status, 'PASS');
+});
+
+test('report protocol validates and finalizes a staged manual workflow before each lease release', t => {
+  const f = setup(t, false, true, true);
+  const command = (name: string, agent: string, ...args: string[]) => [name, taskId, '--agent', agent, ...args];
+  const register = (agent: string, path: string, ...args: string[]) =>
+    f.exec(...command('evidence-add', agent, '--type', 'log', '--path', path, '--description', 'Validation evidence', ...args));
+  const finalize = (agent: string, ...args: string[]) => f.exec(...command('report-finalize', agent, ...args));
+  const dispatch = f.exec('dispatch', taskId);
+  assert.match(f.actions(dispatch.manifest)[planner].prompt, /report-init/);
+  f.receipt({ [planner]: 'plan-protocol' });
+  const planLock = f.lock(planner);
+  assert.equal(planLock.type, 'LEASE_GRANTED');
+  f.exec(...command('report-init', planner, '--role', 'planner'));
+  assert.equal(f.rework(...command('report-check', planner)).code, 'REPORT_DRAFT');
+  assert.equal(f.rework(...command('evidence-add', planner, '--type', 'log', '--path', f.checkout, '--description', 'Outside')).code,
+    'EVIDENCE_OUTSIDE_RESOURCES');
+
+  f.submitPlan();
+  assert.equal(f.rework(...f.releaseArgs(planLock.token)).code, 'EVIDENCE_UNREGISTERED');
+  assert.equal(f.handoff().status, 'WAITING');
+  register(planner, planFile);
+  finalize(planner);
+  f.submitPlan([prefab, 'src'], 1);
+  assert.equal(f.rework(...command('report-check', planner)).code, 'EVIDENCE_CHANGED');
+  register(planner, planFile);
+  assert.equal(f.rework(...command('report-check', planner)).code, 'REPORT_REVISION');
+  const planDigest = f.submitPlan([prefab, 'src'], 2);
+  const plan = finalize(planner);
+  assert.equal(f.rework(...f.releaseArgs(planLock.token, { ...plan, report_sha256: '0'.repeat(64) })).code, 'LEASE_DONE_MISMATCH');
+  f.unlock(planLock.token, plan);
+  assert.equal(f.handoff().stage, 'IMPLEMENT');
+
+  f.receipt({ [implementer]: 'write-protocol' });
+  const writeLock = f.lock(implementer);
+  writeFileSync(join(f.checkout, prefab), 'Updated UI\n');
+  f.report(implementer, 'implementer', { plan_sha256: planDigest });
+  assert.equal(f.rework(...command('report-check', implementer)).path, 'self_checks');
+  f.submitSelfCheck(implementer, planDigest);
+  register(implementer, 'evidence/round-001/implementer-smoke.log');
+  f.unlock(writeLock.token, finalize(implementer));
+  assert.equal(f.handoff().stage, 'QA');
+
+  f.receipt({ [tester]: 'test-protocol', [reviewer]: 'review-protocol' });
+  const visual = 'evidence/round-001/visual-qa/screen/report.json';
+  const testLock = f.lock(tester);
+  f.report(tester, 'tester');
+  assert.equal(f.rework(...command('report-check', tester)).code, 'VISUAL_QA_REQUIRED');
+  f.submitVisualQa();
+  register(tester, visual);
+  f.unlock(testLock.token, finalize(tester));
+  const reviewLock = f.lock(reviewer);
+  f.report(reviewer, 'reviewer');
+  register(reviewer, visual);
+  f.unlock(reviewLock.token, finalize(reviewer));
+  const originalVisual = readFileSync(join(f.resources, visual));
+  writeFileSync(join(f.resources, visual), Buffer.concat([originalVisual, Buffer.from('\n')]));
+  assert.equal(f.rework('collect', taskId).code, 'EVIDENCE_CHANGED');
+  writeFileSync(join(f.resources, visual), originalVisual);
+  assert.equal(f.exec('collect', taskId).verdict.status, 'PASS');
+
+  assert.equal(f.exec('integrate', taskId).round, 2);
+  f.receipt({ [planner]: 'integrate-protocol' }, 2);
+  const integrationLock = f.lock(planner, '--round', '2');
+  f.report(planner, 'integrator', {}, 2);
+  assert.equal(f.rework(...command('report-check', planner, '--round', '2')).code, 'ACCEPTANCE_REQUIRED');
+  const log = 'evidence/round-002/integration.log';
+  f.file(log, 'Passed smoke and diff checks.');
+  register(planner, log, '--round', '2');
+  f.report(planner, 'integrator', {
+    acceptance_results: [{ id: 'AC-1', status: 'PASS', evidence_path: log }],
+    commands: [{ command: 'git diff --check', exit_code: 0, duration_ms: 10, log_path: log }],
+  }, 2);
+  assert.equal(f.rework(...command('report-check', planner, '--round', '2')).code, 'REQUIRED_EVIDENCE');
+  f.report(planner, 'integrator', {
+    acceptance_results: [{ id: 'AC-1', status: 'PASS', evidence_path: log }],
+    commands: [{ command: 'git diff --check', exit_code: 0, duration_ms: 10, log_path: log }],
+    evidence_requirements: [{ requirement: 'UI smoke log', path: log }],
+  }, 2);
+  f.unlock(integrationLock.token, finalize(planner, '--round', '2'));
+  assert.equal(f.exec('verify', taskId).status, 'DONE');
 });

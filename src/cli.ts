@@ -2,20 +2,21 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { evaluateReadiness, figmaResourceManifestSchema, taskContractSchema, taskIdSchema } from './validation/schemas.js';
+import { evaluateReadiness, figmaResourceManifestSchema, taskContractSchema, taskIdSchema, leaseReadySchema, leaseGrantedSchema, leaseDoneSchema } from './validation/schemas.js';
 import { resolveFigmaResources } from './resources/figma-resolver.js';
 import { createTask, getTask, transitionTask } from './state/state-machine.js';
 import { checkDatabaseWrite, explainDatabaseError, openDatabase } from './state/database.js';
 import { dispatch, recordKeplerSessions } from './orchestration/scheduler.js';
-import { collectReports, calculateVerdict, writeEvidenceManifest } from './orchestration/verdict.js';
+import { addReportEvidence, checkReport, finalizeReport, initReport, reportProtocolEnabled, ReportRework, requireFinalizedReport } from './orchestration/report-protocol.js';
+import { type ReportRun, collectReports, calculateVerdict, writeEvidenceManifest } from './orchestration/verdict.js';
 import { approveContract, assertNoAgentLocks, contractFor, reviewBatch, verifyIntegration } from './orchestration/finalize.js';
 import { recover } from './orchestration/recovery.js';
 import { assertHandoffCollect, assertHandoffSlot, checkHandoff, enableStagedWorkflow, handoffLaunch, handoffStatus, isStagedWorkflow, qaBasis } from './orchestration/handoff.js';
 import { makeAdapter } from './adapters/kepler.js';
-import { controllerCommand, controllerLeaseInstructions, writeControllerBootstrap } from './orchestration/controller-session.js';
+import { controllerCommand, controllerLeaseInstructions, installReportProtocol, writeControllerBootstrap } from './orchestration/controller-session.js';
 import type { AgentRole } from './domain/types.js';
 import { currentHead, discoverWorkspace, gitRead } from './workspace/discovery.js';
-import { guardTaskWorkspace, storeWorkspace } from './workspace/guard.js';
+import { assertWorkspace, guardTaskWorkspace, storeWorkspace } from './workspace/guard.js';
 import { acquireWorkspaceLock, assertLockAvailable, getWorkspaceLock, lockModeFor, releaseWorkspaceLock } from './workspace/locks.js';
 import { recordWorkspaceEvidence } from './workspace/evidence.js';
 import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset, recordNodeMapping, validateAssetProvenance, importAssetThroughGate } from './assets-resolver.js';
@@ -23,7 +24,8 @@ import { readFileSync as readBytes } from 'node:fs';
 import { validateVisualQaCaseArtifact, visualQaBatch, visualQaGate, visualQaPreflight, visualQaRequired, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
-const commands = 'init|intake|controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|visual-qa';
+const reportCommands = ['report-init', 'evidence-add', 'report-check', 'report-finalize'];
+const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|visual-qa';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -35,6 +37,8 @@ async function main() {
       'controller-root': { type: 'string' }, project: { type: 'string' }, file: { type: 'string' }, task: { type: 'string' }, node: { type: 'string' }, 'file-key': { type: 'string' }, revision: { type: 'string' }, 'workspace-owner': { type: 'string' },
       agent: { type: 'string' }, token: { type: 'string' }, unity: { type: 'boolean' }, catalog: { type: 'string' }, 'mcp-server': { type: 'string' }, 'access-scope': { type: 'string' },
       session: { type: 'string' }, checkout: { type: 'string' }, branch: { type: 'string' }, request: { type: 'string' },
+      'report-protocol': { type: 'boolean' }, message: { type: 'string' }, role: { type: 'string' },
+      type: { type: 'string' }, path: { type: 'string' }, description: { type: 'string' },
       case: { type: 'string' }, frame: { type: 'string' }, reference: { type: 'string' }, implementation: { type: 'string' }, profile: { type: 'string' }, timeout: { type: 'string' },
     },
   });
@@ -124,12 +128,12 @@ async function main() {
   const resources = resolve(stateRoot, 'resources', 'tasks', id ?? '');
   const intake = resolve(resources, 'intake');
   const round = Number(values.round ?? second ?? 1);
-  if (['dispatch', 'repair', 'record-sessions', 'handoff-check', 'collect', 'verdict', 'agent-lock', 'controller-lock', 'controller-unlock', 'workspace-check'].includes(command) &&
+  if ([...reportCommands, 'dispatch', 'repair', 'record-sessions', 'handoff-check', 'collect', 'verdict', 'agent-lock', 'controller-lock', 'controller-unlock', 'workspace-check'].includes(command) &&
       (!Number.isSafeInteger(round) || round < 1)) throw new Error('Round must be a positive integer.');
   const adapter = ['dispatch', 'repair', 'retry-blocked', 'integrate', 'handoff-check'].includes(command) ? makeAdapter(adapterName, resources) : undefined;
   const database = resolve(stateRoot, 'state/loop.db');
   const db = (() => {
-    try { return openDatabase(database); }
+    try { return openDatabase(database, reportCommands.includes(command)); }
     catch (error) { throw explainDatabaseError(error, database); }
   })();
   try {
@@ -137,7 +141,7 @@ async function main() {
     if (command === 'recover') {
       const tasks = recover(db, id).map(recovered => {
         const task = recovered.runs.some(run => run.lock_owner === 'controller')
-          ? { ...recovered, lease_instructions: controllerLeaseInstructions(controllerCommand(stateRoot), recovered.id) }
+          ? { ...recovered, lease_instructions: controllerLeaseInstructions(controllerCommand(stateRoot), recovered.id, reportProtocolEnabled(resolve(stateRoot, 'resources/tasks', recovered.id))) }
           : recovered;
         if (!task.current_round || !isStagedWorkflow(db, task.id, task.current_round) || task.runs.some(run => run.role === 'integrator')) return task;
         const taskResources = resolve(stateRoot, 'resources', 'tasks', task.id);
@@ -163,6 +167,7 @@ async function main() {
       const snapshot = discoverWorkspace(sessionPath, owner);
       const task = createTask(db, { id: taskId, title });
       if (!existing && command === 'controller' && values.ui) enableStagedWorkflow(db, taskId);
+      if (!existing && values['report-protocol']) installReportProtocol(resources);
       storeWorkspace(db, taskId, snapshot);
       mkdirSync(intake, { recursive: true });
       writeFileSync(ticket, raw!);
@@ -171,7 +176,7 @@ async function main() {
       if (command !== 'controller') return print(current);
       const staged = isStagedWorkflow(db, taskId);
       const bootstrap = resolve(resources, 'task-resources.json');
-      if (staged && existsSync(bootstrap)) return print({
+      if (existsSync(bootstrap)) return print({
         task_id: taskId, status: current.status, workspace: current.workspace,
         controller_prompt: resolve(resources, 'controller.md'), task_resources: bootstrap,
       });
@@ -180,14 +185,42 @@ async function main() {
     const task = getTask(db, taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     const staged = isStagedWorkflow(db, taskId);
+    const protocol = reportProtocolEnabled(resources);
     const stagedRound = (number: number) => isStagedWorkflow(db, taskId, number) && !db.prepare(
       "SELECT 1 FROM agent_runs WHERE round_id=? AND role='integrator'"
     ).get(`${taskId}-round-${number}`);
     const handoffContext = (number: number) => ({ taskId, round: number, resources, contract: contractFor(db, resources, taskId) });
     if (command === 'status') return print(staged ? { ...task, handoff: handoffStatus(db, taskId, task.current_round) } : task);
     const agentRun = (number: number, agentId: string) => db.prepare(
-      'SELECT role,status,report_path,session_id,lock_owner FROM agent_runs WHERE round_id=? AND agent_id=?'
+      'SELECT id,agent_id,role,status,report_path,session_id,lock_owner FROM agent_runs WHERE round_id=? AND agent_id=?'
     ).get(`${taskId}-round-${number}`, agentId);
+    const slotFor = (number: number, agentId: string) => {
+      const run = agentRun(number, agentId) as (ReportRun & { status: string }) | undefined;
+      if (!run?.session_id || !run.report_path) throw new Error('Record the session for this report slot first.');
+      return { taskId, round: number, resources, run };
+    };
+    const assertRoundFinalized = (number: number) => {
+      if (!protocol) return;
+      const runs = db.prepare('SELECT agent_id FROM agent_runs WHERE round_id=? ORDER BY agent_id').all(`${taskId}-round-${number}`);
+      for (const run of runs) requireFinalizedReport(db, slotFor(number, String(run.agent_id)));
+    };
+    if (reportCommands.includes(command)) {
+      if (!protocol) throw new Error('This task was created without --report-protocol.');
+      if (round !== task.current_round) throw new Error('Use the current round for report commands.');
+      const slot = slotFor(round, taskIdSchema.parse(values.agent));
+      if (!task.workspace) throw new Error('Task has no workspace.');
+      const workspace = assertWorkspace(task.workspace, sessionPath);
+      if (command === 'report-check') {
+        const { revision } = checkReport(db, slot);
+        return print({ status: 'READY', revision, report_path: slot.run.report_path });
+      }
+      if (!['RUNNING', 'PREPARED'].includes(slot.run.status)) throw new Error('Use an active report slot.');
+      if (command === 'report-init') return print(initReport(slot, values.role));
+      if (command === 'evidence-add') return print(addReportEvidence(slot, {
+        type: values.type, path: values.path, description: values.description,
+      }));
+      return print(finalizeReport(db, slot, workspace));
+    }
     if (command === 'agent-unlock' || command === 'controller-unlock') {
       const controllerUnlock = command === 'controller-unlock';
       if (!values.token) throw new Error('Provide the token from the lock grant.');
@@ -199,11 +232,25 @@ async function main() {
             lock.round !== round || lock.agent_id !== values.agent) {
           throw new Error('LEASE_SESSION_MISMATCH: lock does not belong to the recorded session and slot.');
         }
-        if (typeof run.report_path !== 'string' || !existsSync(run.report_path)) {
+        if (!protocol && (typeof run.report_path !== 'string' || !existsSync(run.report_path))) {
           throw new Error('LEASE_REPORT_MISSING: waiting for the session report before releasing the lock.');
         }
       } else if (run?.lock_owner === 'controller') {
         throw new Error('CONTROLLER_LOCK_REQUIRED: the Controller releases this slot.');
+      }
+      if (protocol && lock.round > 0) {
+        const slot = slotFor(lock.round, lock.agent_id);
+        const finalized = requireFinalizedReport(db, slot, { token: values.token, workspace: guardTaskWorkspace(db, taskId, sessionPath) });
+        if (controllerUnlock) {
+          let message;
+          try { message = leaseDoneSchema.parse(JSON.parse(values.message ?? '')); }
+          catch (error) { throw new ReportRework(lock.agent_id, [{ path: 'message', code: 'LEASE_DONE_SCHEMA', message: String(error) }]); }
+          if (message.task_id !== taskId || message.round !== lock.round || message.agent_id !== lock.agent_id ||
+              message.session_id !== values.session || message.token !== values.token ||
+              message.report_path !== finalized.report_path || message.report_sha256 !== finalized.report_sha256) {
+            throw new ReportRework(lock.agent_id, [{ path: 'message', code: 'LEASE_DONE_MISMATCH', message: 'Send LEASE_DONE with the current lease and finalized report path and digest.' }]);
+          }
+        }
       }
       let evidence: string;
       let violation: string | undefined;
@@ -228,14 +275,14 @@ async function main() {
         const stagedRun = lock.round && stagedRound(lock.round) ? db.prepare(
           'SELECT role,report_path FROM agent_runs WHERE round_id=? AND agent_id=?'
         ).get(`${taskId}-round-${lock.round}`, lock.agent_id) : undefined;
-        const path = integrator?.report_path ?? stagedRun?.report_path;
+        const path = protocol && lock.round > 0 ? run?.report_path : integrator?.report_path ?? stagedRun?.report_path;
         const report = typeof path === 'string' ? path : undefined;
         const basis = stagedRun?.role === 'tester' || stagedRun?.role === 'reviewer'
           ? qaBasis(db, handoffContext(lock.round)) : undefined;
         evidence = recordWorkspaceEvidence(workspace, lock.mode, directory, lock.agent_id, contract?.data?.repository.target_paths ?? [], lock.head_before, report, basis);
         captured = true;
       } finally {
-        if (captured || !controllerUnlock) releaseWorkspaceLock(db, taskId, values.token);
+        if (captured || (!controllerUnlock && (!protocol || lock.round === 0))) releaseWorkspaceLock(db, taskId, values.token);
       }
       return print({ released: true, evidence, ...(violation ? { violation } : {}) });
     }
@@ -267,6 +314,14 @@ async function main() {
         if (!values.request || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(values.request)) {
           throw new Error('Provide the request UUID from LEASE_READY with --request.');
         }
+        if (protocol) {
+          const ready = leaseReadySchema.parse(JSON.parse(values.message ?? ''));
+          if (ready.task_id !== taskId || ready.round !== round || ready.agent_id !== agentId ||
+              ready.session_id !== values.session || ready.checkout !== values.checkout || ready.branch !== values.branch ||
+              ready.request_id !== values.request || ready.needs_unity !== !!values.unity) {
+            throw new Error('LEASE_READY_MISMATCH: inbox message and recorded session or grant arguments differ.');
+          }
+        }
       } else if (command === 'agent-lock' && run?.lock_owner === 'controller') {
         throw new Error('CONTROLLER_LOCK_REQUIRED: wait for the Controller to grant this slot.');
       }
@@ -282,6 +337,11 @@ async function main() {
         return print({ workspace, lock: request.mode });
       }
       const grant = acquireWorkspaceLock(db, request, check);
+      if (controllerLock && protocol) return print(leaseGrantedSchema.parse({
+        protocol_version: 1, type: 'LEASE_GRANTED', task_id: taskId, round, agent_id: agentId,
+        request_id: request.requestId, token: grant.token, mode: grant.mode, checkout: workspace.path,
+        branch: workspace.branch, created_at: new Date().toISOString(),
+      }));
       return print(controllerLock ? { ...grant, event: 'LEASE_GRANTED', task_id: taskId, round, agent_id: agentId,
         session_id: values.session, request_id: request.requestId } : grant);
     }
@@ -356,11 +416,20 @@ async function main() {
         ? `kepler-dispatch-${batch.stage.toLowerCase()}.json` : 'kepler-dispatch.json');
       return { ...batch, adapter: adapterName, manifest: adapterName === 'manual' && existsSync(manifest) ? manifest : undefined,
         ...(batch.runs.some(run => run.lock_owner === 'controller')
-          ? { lease_instructions: controllerLeaseInstructions(controllerCommand(stateRoot), taskId) } : {}),
+          ? { lease_instructions: controllerLeaseInstructions(controllerCommand(stateRoot), taskId, protocol) } : {}),
       };
     };
     if (command === 'handoff-check') {
       if (!stagedRound(round)) throw new Error('Handoff checks apply to staged execution rounds only.');
+      if (protocol && !db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? LIMIT 1').get(taskId)) {
+        const view = handoffLaunch(db, handoffContext(round));
+        const agent = view.launchable[0];
+        const run = agent && agentRun(round, agent);
+        if (run && ['PLAN', 'IMPLEMENT'].includes(view.stage) && run.session_id &&
+            typeof run.report_path === 'string' && existsSync(run.report_path)) {
+          requireFinalizedReport(db, slotFor(round, agent));
+        }
+      }
       const result = checkHandoff(db, handoffContext(round));
       if (result.status === 'READY' && result.stage !== 'COLLECT') {
         const batch = await prepare(round, []);
@@ -382,6 +451,8 @@ async function main() {
     }
     if (command === 'collect' || command === 'verdict') {
       if (['BLOCKED', 'FAILED'].includes(task.status)) return print({ task });
+      assertNoAgentLocks(db, taskId);
+      assertRoundFinalized(round);
       const result = reviewBatch(db, taskId, round, resources,
         stagedRound(round) ? () => assertHandoffCollect(db, handoffContext(round)) : undefined);
       return print(command === 'verdict' ? { ...result.verdict, task: result.task } : {
@@ -458,6 +529,7 @@ async function main() {
     if (command === 'integrate') {
       if (task.status === 'REVIEWING') {
         assertNoAgentLocks(db, taskId);
+        assertRoundFinalized(task.current_round);
         const check = stagedRound(task.current_round) ? () => {
           assertNoAgentLocks(db, taskId);
           try { assertHandoffCollect(db, handoffContext(task.current_round)); }
@@ -477,10 +549,18 @@ async function main() {
         'Finalize the candidate on the shared checkout under your write lock. Do not merge or switch branches. Run every contract validation command exactly as listed, within its timeout, and save its exit code, duration and log. Verify every required acceptance criterion. In acceptance_results map each required criterion ID to status and evidence_path. In evidence_requirements map the exact required_evidence strings to actual paths. Put those artifacts in evidence too. Return FAIL or BLOCKED when verification does not pass. Write the report before releasing the lock.'));
     }
     if (command === 'verify') {
+      if (protocol && ['INTEGRATING', 'VERIFYING'].includes(task.status)) {
+        assertNoAgentLocks(db, taskId);
+        assertRoundFinalized(task.current_round);
+      }
       return print(verifyIntegration(db, taskId, resources));
     }
     if (command === 'export-evidence') return print({ path: writeEvidenceManifest(db, taskId, task.current_round, resolve(resources, 'final/evidence-manifest.json'), resources) });
   } catch (error) {
+    if (error instanceof ReportRework) {
+      process.exitCode = 1;
+      return print(error.result());
+    }
     throw explainDatabaseError(error, database);
   } finally {
     db.close();

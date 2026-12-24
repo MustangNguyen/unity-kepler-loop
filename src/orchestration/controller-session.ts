@@ -1,22 +1,39 @@
-import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportProtocolEnabled } from './report-protocol.js';
 import type { Workspace } from '../workspace/discovery.js';
 
 const packageRoot = fileURLToPath(new URL('../..', import.meta.url));
 const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
 
 export function controllerCommand(stateRoot: string) {
-  return `node ${quote(resolve(packageRoot, 'dist/index.js'))} --controller-root ${quote(stateRoot)}`;
+  const configured = process.env.KEPLER_LOOP_CLI?.trim();
+  const bundled = resolve(packageRoot, 'dist/index.js');
+  const command = configured || (existsSync(bundled) ? `node ${quote(bundled)}` : `npm --prefix ${quote(packageRoot)} run dev --`);
+  return `${command} --controller-root ${quote(stateRoot)}`;
 }
 
-export function controllerLeaseInstructions(cli: string, taskId: string) {
+export function controllerLeaseInstructions(cli: string, taskId: string, protocol = false) {
+  if (protocol) return `Read lease messages with inbox_read. Match each native sender to the recorded session for the task, round and agent. On LEASE_READY, run \`${cli} controller-lock ${taskId} --round <round> --agent <agent-id> --session <native-sender-id> --checkout <reported-checkout> --branch <reported-branch> --request <request-uuid> --message <complete-LEASE_READY-JSON>\`. Shell-quote every value. Add --unity when needs_unity is true. On LOCK_BUSY, wait and retry. Send the returned LEASE_GRANTED message to the same session. On recovery reconcile prior prompts before resending. On LEASE_DONE, run \`${cli} controller-unlock ${taskId} --round <round> --agent <agent-id> --session <native-sender-id> --token <reported-token> --message <complete-LEASE_DONE-JSON>\`. On FIX_REPORT_IN_CURRENT_SESSION send the diagnostic to that same session and keep later slots closed. Ask it to fix, finalize and resend using its current token while the lock is held. After a prior release, request a fresh LEASE_READY from that session. Use a higher report revision when resubmitting changed finalized evidence. Advance the handoff or collect after successful release.`;
   return `For actions with lock_owner=controller, use inbox_read and match the native sender ID to the recorded session for the task, round and slot. On LEASE_READY, run \`${cli} controller-lock ${taskId} --round <round> --agent <agent-id> --session <native-sender-id> --checkout <reported-checkout> --branch <reported-branch> --request <request-uuid>\`, with shell-quoted values. Add --unity when the session requests Unity. On LOCK_BUSY keep the slot waiting and retry after the conflicting lock is released. On success use session_send to prompt that same session with the LEASE_GRANTED JSON. On recovery reconcile its prior prompts before resending a grant. On LEASE_DONE from the recorded sender, after it confirms work and Unity use have stopped, run \`${cli} controller-unlock ${taskId} --round <round> --agent <agent-id> --session <native-sender-id> --token <reported-token>\`. Then advance the handoff or collect. A report file or an idle session alone does not authorize release. For rework, send the existing session a new prompt to report LEASE_READY again.`;
+}
+
+export function installReportProtocol(resources: string) {
+  const directory = resolve(resources, 'workflow');
+  mkdirSync(directory, { recursive: true });
+  for (const name of ['agent-report', 'implementation-plan', 'lease-ready', 'lease-granted', 'lease-done']) {
+    const target = name.startsWith('lease-') ? name + '.json' : name + '.schema.json';
+    copyFileSync(resolve(packageRoot, 'schemas', name + '.json'), resolve(directory, target));
+  }
+  writeFileSync(resolve(directory, 'report-protocol-v1'), '1\n', { flag: 'wx' });
 }
 
 export function writeControllerBootstrap(taskId: string, root: string, resources: string, ui: boolean, workspace: Workspace, staged = false) {
   const workflow = resolve(resources, 'workflow');
+  const protocol = reportProtocolEnabled(resources);
   mkdirSync(workflow, { recursive: true });
+  const leaseSchemas = protocol ? ['lease-ready', 'lease-granted', 'lease-done'].map(name => resolve(workflow, name + '.json')) : [];
   const ticket = resolve(resources, 'intake/raw-ticket.md');
   const contract = resolve(resources, 'intake/task-contract.json');
   const clarification = resolve(resources, 'intake/clarification-log.json');
@@ -33,10 +50,11 @@ export function writeControllerBootstrap(taskId: string, root: string, resources
 
   copyFileSync(resolve(packageRoot, staged ? 'workflows/ui-figma-staged.yaml' : 'workflows/ui-figma.yaml'), workflowPath);
   copyFileSync(resolve(packageRoot, 'schemas/agent-report.json'), schema);
-  if (staged) copyFileSync(resolve(packageRoot, 'schemas/implementation-plan.json'), planSchema);
+  if (staged || protocol) copyFileSync(resolve(packageRoot, 'schemas/implementation-plan.json'), planSchema);
   writeFileSync(manifest, JSON.stringify({
     task_id: taskId, status: 'awaiting_kepler_start', mode: ui ? 'ui' : 'general', ...(staged ? { workflow_version: 2 } : {}),
-    workspace, attach: [ticket, workflowPath, schema, ...(staged ? [planSchema] : []), clarification, requirement, figmaManifest, contract], controller_prompt: prompt,
+    workspace, ...(protocol ? { report_protocol_version: 1 } : {}),
+    attach: [ticket, workflowPath, schema, ...leaseSchemas, ...(staged || protocol ? [planSchema] : []), clarification, requirement, figmaManifest, contract], controller_prompt: prompt,
   }, null, 2));
   writeFileSync(clarification, JSON.stringify({ task_id: taskId, status: 'NEEDS_CLARIFICATION', questions: [] }, null, 2));
   writeFileSync(requirement, JSON.stringify({
@@ -67,7 +85,7 @@ ${intakeSteps}
 5. Start the execution round with \`${cli} dispatch ${taskId} --round 1 --adapter manual\`. The round manifest is ${dispatch}. Preparation does not start sessions.
 6. For every execution, repair or integration batch, use the manifest returned by the command. Before each launch run \`${cli} workspace-check ${taskId} --round <round> --agent <agent-id>\`. Start native sessions only in the exact workspace. Never reuse a session from a previous round. Use only the manifest title and prompt as input. Pass repairs only through the task contract, checkout, and relevant report or evidence files. Before calling session_start, reconcile by task, round and action to avoid a duplicate, including a native session started before its ID was recorded. ${launchOrder} Actions with lock_owner=agent acquire and release their own locks.
 7. Record each launched action's real native ID in ${receipt}, replacing <round> with the number from the manifest. Run \`${cli} record-sessions ${taskId} --round <round>\`. While waiting on the native inbox, check expected report files and lock release. If a session has ended without its report or lock release, report the missing artifact or active lock. Do not invent IDs, reports, test results or evidence.${handoff}
-   ${controllerLeaseInstructions(cli, taskId)}
+   ${controllerLeaseInstructions(cli, taskId, protocol)}
 8. For an execution or repair round run \`${cli} collect ${taskId} --round <round>\`. If PASS, run \`${cli} integrate ${taskId} --adapter manual\` and start the single Integrator from its manifest as in steps 5–7. For FAIL with task still REVIEWING, run \`${cli} repair ${taskId} --round <round> --adapter manual\`, start only the returned repair slots, and repeat collection. Stop and surface the exact reason for BLOCKED or FAILED.
 9. When the Integrator has completed and released its lock run \`${cli} verify ${taskId}\`. Report the actual final status and links to the integration report and evidence manifest. Do not announce DONE unless the CLI returns DONE.
 10. On restart, first run \`${cli} recover ${taskId}\` and use persisted phase, slots and session IDs.${staged ? ' In a staged execution or repair round, use the saved handoff stage to reconcile native sessions and repeat handoff-check when needed.' : ''} Resume a stopped session only via a supported Kepler operation on that same session. If the operation is unavailable or state is ambiguous, ask for help; do not start a duplicate or clear a lease. For an already collected REVIEWING round repeat collection to read the verdict. For INTEGRATING reconcile its manifest and run verify once the Integrator report and lock release are present.
