@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "number",
+      "const": 1
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "contract_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "figma_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "asset_id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "figma_file_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "figma_revision": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "figma_node_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "purpose": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "usage_policy": {
+            "type": "string",
+            "enum": [
+              "IMPLEMENTATION_REQUIRED",
+              "IMPLEMENTATION_OPTIONAL",
+              "REFERENCE_ONLY",
+              "CONTENT_PLACEHOLDER",
+              "EXTERNAL_RUNTIME_ASSET",
+              "FORBIDDEN_RUNTIME"
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "resolution": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "REUSE",
+                  "IMPORT",
+                  "BLOCKED",
+                  "AMBIGUOUS",
+                  "REFERENCE_ONLY",
+                  "EXTERNAL_REPLACEMENT"
+                ]
+              },
+              "project_asset": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "guid": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "byte_sha256": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "normalized_sha256": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "additionalProperties": false
+          },
+          "expected_usage": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "scene": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "prefab": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "game_object": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "component": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "field": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "field_path": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "scene": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "prefab": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "game_object": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "component": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "field": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "field_path": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            ]
+          },
+          "replacement": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "path": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "asset_id",
+          "purpose",
+          "usage_policy",
+          "required",
+          "resolution"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "task_id",
+    "assets"
+  ],
+  "additionalProperties": false
+}

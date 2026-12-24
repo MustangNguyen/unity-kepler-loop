@@ -99,6 +99,9 @@ const manifestResourceSchema = z.strictObject({
   revision: nonempty,
   frame_name: nonempty.optional(),
   node_id: nonempty.optional(),
+  usage_policy: z.enum(['IMPLEMENTATION_REQUIRED','IMPLEMENTATION_OPTIONAL','REFERENCE_ONLY','CONTENT_PLACEHOLDER','EXTERNAL_RUNTIME_ASSET','FORBIDDEN_RUNTIME']).optional(),
+  required: z.boolean().optional(),
+  replacement: z.strictObject({ kind: nonempty, path: nonempty }).nullable().optional(),
 });
 
 export const figmaResourceManifestSchema = z.strictObject({
@@ -112,6 +115,16 @@ export const figmaResourceManifestSchema = z.strictObject({
   resources: z.array(manifestResourceSchema).default([]),
   candidates: z.array(z.record(z.string(), z.unknown())),
   input_hash: nonempty.optional(),
+  contract_sha256: sha256.optional(),
+});
+
+const assetPlanEntrySchema = z.strictObject({
+  asset_id: nonempty,
+  usage_policy: z.enum(['IMPLEMENTATION_REQUIRED','IMPLEMENTATION_OPTIONAL','REFERENCE_ONLY','CONTENT_PLACEHOLDER','EXTERNAL_RUNTIME_ASSET','FORBIDDEN_RUNTIME']),
+  project_path: nonempty.nullable().optional(),
+  runtime_target: nonempty.nullable().optional(),
+  required: z.boolean(),
+  replacement: z.strictObject({ kind: nonempty, path: nonempty }).nullable().optional(),
 });
 
 export const taskContractSchema = z.strictObject({
@@ -176,6 +189,7 @@ export const implementationPlanSchema = z.strictObject({
   preserve: z.array(nonempty),
   references: z.array(nonempty),
   asset_notes: z.array(nonempty),
+  asset_plan: z.array(assetPlanEntrySchema).optional(),
   checks: z.array(planCheckSchema).min(1),
 });
 
@@ -255,6 +269,11 @@ export const agentReportSchema = z.strictObject({
   })).optional(),
   plan_sha256: sha256.optional(),
   self_checks: z.array(selfCheckSchema).optional(),
+  asset_bindings: z.array(z.strictObject({
+    asset_id: nonempty, actual_path: nonempty.nullable().optional(), actual_guid: nonempty.nullable().optional(),
+    actual_byte_sha256: sha256.nullable().optional(), actual_normalized_sha256: sha256.nullable().optional(),
+    usage_location: nonempty.nullable().optional(), status: z.enum(['USED','MISSING','WRONG_ASSET','UNUSED','FORBIDDEN_USE','BLOCKED']), evidence_path: nonempty,
+  })).optional(),
   changed_files: z.array(nonempty),
   commit: nonempty.nullable(),
   next_action: z.enum(NEXT_ACTIONS),
@@ -267,6 +286,20 @@ export type ImplementationPlan = z.infer<typeof implementationPlanSchema>;
 export type AgentReport = z.infer<typeof agentReportSchema>;
 export type RequirementContract = z.infer<typeof requirementContractSchema>;
 export type FigmaResourceManifest = z.infer<typeof figmaResourceManifestSchema>;
+
+export const assetUsageManifestSchema = z.strictObject({
+  schema_version: z.literal(1), task_id: taskIdSchema, contract_sha256: sha256.optional(), figma_manifest_sha256: sha256.optional(),
+  assets: z.array(z.strictObject({
+    asset_id: nonempty, figma_file_key: nonempty.nullable().optional(), figma_revision: nonempty.nullable().optional(), figma_node_id: nonempty.nullable().optional(),
+    purpose: nonempty, usage_policy: z.enum(['IMPLEMENTATION_REQUIRED','IMPLEMENTATION_OPTIONAL','REFERENCE_ONLY','CONTENT_PLACEHOLDER','EXTERNAL_RUNTIME_ASSET','FORBIDDEN_RUNTIME']), required: z.boolean(),
+    resolution: z.strictObject({ status: z.enum(['REUSE','IMPORT','BLOCKED','AMBIGUOUS','REFERENCE_ONLY','EXTERNAL_REPLACEMENT']), project_asset: z.strictObject({ path: nonempty, guid: nonempty.optional(), byte_sha256: sha256.optional(), normalized_sha256: sha256.optional() }).optional() }),
+    expected_usage: z.union([
+      z.strictObject({ scene: nonempty.optional(), prefab: nonempty.optional(), game_object: nonempty.optional(), component: nonempty.optional(), field: nonempty.optional(), field_path: nonempty.optional() }),
+      z.array(z.strictObject({ scene: nonempty.optional(), prefab: nonempty.optional(), game_object: nonempty.optional(), component: nonempty.optional(), field: nonempty.optional(), field_path: nonempty.optional() })),
+    ]).optional(),
+    replacement: z.strictObject({ kind: nonempty, path: nonempty }).nullable().optional(),
+  })),
+});
 
 export const executionTaskContractSchema = taskContractSchema;
 

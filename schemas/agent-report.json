@@ -305,6 +305,94 @@
         ]
       }
     },
+    "asset_bindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "asset_id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "actual_path": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "actual_guid": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "actual_byte_sha256": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "actual_normalized_sha256": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "usage_location": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "USED",
+              "MISSING",
+              "WRONG_ASSET",
+              "UNUSED",
+              "FORBIDDEN_USE",
+              "BLOCKED"
+            ]
+          },
+          "evidence_path": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "required": [
+          "asset_id",
+          "status",
+          "evidence_path"
+        ],
+        "additionalProperties": false
+      }
+    },
     "changed_files": {
       "type": "array",
       "items": {

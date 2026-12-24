@@ -68,6 +68,85 @@
         "pattern": "\\S"
       }
     },
+    "asset_plan": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "asset_id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "usage_policy": {
+            "type": "string",
+            "enum": [
+              "IMPLEMENTATION_REQUIRED",
+              "IMPLEMENTATION_OPTIONAL",
+              "REFERENCE_ONLY",
+              "CONTENT_PLACEHOLDER",
+              "EXTERNAL_RUNTIME_ASSET",
+              "FORBIDDEN_RUNTIME"
+            ]
+          },
+          "project_path": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runtime_target": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "replacement": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "path": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "asset_id",
+          "usage_policy",
+          "required"
+        ],
+        "additionalProperties": false
+      }
+    },
     "checks": {
       "minItems": 1,
       "type": "array",
