@@ -31,7 +31,7 @@ export function workspaceFingerprint(workspace: Workspace, targetPaths: string[]
 
 export function recordWorkspaceEvidence(
   workspace: Workspace, mode: LockMode, directory: string, agentId: string, targetPaths: string[], headBefore: string | null,
-  integrationReport?: string,
+  report?: string, qaBasis?: string,
 ) {
   const head = currentHead(workspace.path);
   const status = gitRead(workspace.path, 'status', '--short');
@@ -46,9 +46,17 @@ export function recordWorkspaceEvidence(
         + gitRead(workspace.path, ...args, '--', ...targetPaths);
     writeFileSync(diff, content);
   }
-  const finalProof = integrationReport ? {
-    report_sha256: existsSync(integrationReport) ? digestFile(integrationReport) : null,
+  const reportSha = report && existsSync(report) ? digestFile(report) : null;
+  if (qaBasis && existsSync(file)) {
+    const previous = JSON.parse(readFileSync(file, 'utf8'));
+    if (previous.qa_basis !== qaBasis && previous.report_sha256 === reportSha) {
+      throw new Error('QA report is from an older handoff. Rerun the checks and submit a new revision before unlocking.');
+    }
+  }
+  const finalProof = report ? {
+    report_sha256: reportSha,
     fingerprint: workspaceFingerprint(workspace, targetPaths),
+    qa_basis: qaBasis,
   } : {};
   writeFileSync(file, JSON.stringify({ workspace, head_before: headBefore, head, status_short: status, diff, ...finalProof, captured_at: new Date().toISOString() }, null, 2));
   return file;

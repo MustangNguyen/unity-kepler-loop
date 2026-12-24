@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { appendEvent } from '../state/events.js';
 import { guardTaskWorkspace } from './guard.js';
 import { currentHead, gitRead } from './discovery.js';
 
@@ -27,16 +28,35 @@ export function assertLockAvailable(db: DatabaseSync, path: string, input: LockR
 }
 
 export function acquireWorkspaceLock(db: DatabaseSync, input: {
-  taskId: string; round: number; agentId: string; mode: LockMode; sessionPath: string;
-}) {
+  taskId: string; round: number; agentId: string; mode: LockMode; sessionPath: string; requestId?: string;
+}, check?: () => void) {
   const workspace = guardTaskWorkspace(db, input.taskId, input.sessionPath);
-  const statusBefore = gitRead(workspace.path, 'status', '--porcelain=v1');
   const token = randomUUID();
   db.exec('BEGIN IMMEDIATE');
   try {
+    check?.();
+    if (input.requestId) {
+      const previous = db.prepare(`SELECT json_extract(payload,'$.request_id') AS request_id FROM events
+        WHERE task_id=? AND event_type='CONTROLLER_LEASE_GRANTED' AND json_extract(payload,'$.round')=?
+        AND json_extract(payload,'$.agent_id')=? ORDER BY id DESC LIMIT 1`).get(input.taskId, input.round, input.agentId);
+      const held = db.prepare('SELECT token, mode, path FROM workspace_locks WHERE task_id=? AND round=? AND agent_id=?')
+        .get(input.taskId, input.round, input.agentId);
+      if (previous?.request_id === input.requestId && held?.mode === input.mode && held.path === workspace.path) {
+        db.exec('COMMIT');
+        return { token: String(held.token), mode: input.mode, workspace };
+      }
+      const seen = db.prepare(`SELECT 1 FROM events WHERE task_id=? AND event_type='CONTROLLER_LEASE_GRANTED'
+        AND json_extract(payload,'$.round')=? AND json_extract(payload,'$.agent_id')=?
+        AND json_extract(payload,'$.request_id')=? LIMIT 1`).get(input.taskId, input.round, input.agentId, input.requestId);
+      if (seen) throw new Error('LEASE_REQUEST_ALREADY_USED: wait for a fresh LEASE_READY request.');
+    }
     assertLockAvailable(db, workspace.path, input);
+    const statusBefore = gitRead(workspace.path, 'status', '--porcelain=v1');
     db.prepare(`INSERT INTO workspace_locks(token,path,task_id,round,agent_id,mode,acquired_at,head_before,status_before)
       VALUES (?,?,?,?,?,?,?,?,?)`).run(token, workspace.path, input.taskId, input.round, input.agentId, input.mode, new Date().toISOString(), currentHead(workspace.path), statusBefore);
+    if (input.requestId) {
+      appendEvent(db, input.taskId, 'CONTROLLER_LEASE_GRANTED', { round: input.round, agent_id: input.agentId, request_id: input.requestId });
+    }
     db.exec('COMMIT');
     return { token, mode: input.mode, workspace };
   } catch (error) {
