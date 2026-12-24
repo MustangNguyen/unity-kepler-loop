@@ -2,6 +2,24 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+export function checkDatabaseWrite(db: DatabaseSync) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // A real write exercises SQLite's journal creation in the database directory.
+    db.exec('CREATE TABLE main.kepler_storage_probe (probe INTEGER)');
+  } finally {
+    db.exec('ROLLBACK');
+  }
+}
+
+export function explainDatabaseError(error: unknown, path: string) {
+  if (error instanceof Error && 'errcode' in error && typeof error.errcode === 'number' &&
+      (error.errcode & 0xff) === 8) {
+    return new Error(`CONTROLLER_STORAGE_READONLY: ${error.message} (SQLite ${error.errcode}). ${path} and its journal directory must be writable from this session. Run storage-check from the affected session after restoring access.`, { cause: error });
+  }
+  return error;
+}
+
 /** Open the controller database and create the durable state schema. */
 export function openDatabase(path = 'state/loop.db'): DatabaseSync {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -22,6 +40,7 @@ export function openDatabase(path = 'state/loop.db'): DatabaseSync {
       id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
       round_id TEXT REFERENCES rounds(id) ON DELETE SET NULL, agent_id TEXT NOT NULL,
       role TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT,
+      lock_owner TEXT NOT NULL DEFAULT 'agent',
       report_path TEXT, retry_count INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(round_id, agent_id)
     );
@@ -55,6 +74,18 @@ export function openDatabase(path = 'state/loop.db'): DatabaseSync {
   const lockColumns = db.prepare('PRAGMA table_info(workspace_locks)').all() as Array<{ name: string }>;
   if (!lockColumns.some(column => column.name === 'status_before')) {
     db.exec("ALTER TABLE workspace_locks ADD COLUMN status_before TEXT NOT NULL DEFAULT ''");
+  }
+  const hasLockOwner = () => db.prepare("SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='lock_owner'").get();
+  if (!hasLockOwner()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!hasLockOwner()) db.exec("ALTER TABLE agent_runs ADD COLUMN lock_owner TEXT NOT NULL DEFAULT 'agent'");
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      db.close();
+      throw error;
+    }
   }
   return db;
 }

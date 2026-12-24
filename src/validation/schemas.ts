@@ -8,6 +8,7 @@ import {
 const nonempty = z.string().regex(/\S/, 'Must contain non-whitespace text');
 const nonnegative = z.int().nonnegative();
 const positive = z.int().positive();
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 
 export const taskIdSchema = z.string().regex(/^[a-zA-Z0-9_-]+$/, 'Invalid task ID');
 
@@ -137,6 +138,40 @@ export const taskContractSchema = z.strictObject({
   readiness: z.enum(['READY', 'BLOCKED']),
 });
 
+const planCheckSchema = z.strictObject({
+  id: nonempty,
+  acceptance_ids: z.array(nonempty).min(1),
+  method: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('command'), name: nonempty }),
+    z.strictObject({ kind: z.literal('manual'), instructions: nonempty }),
+  ]),
+  expected: nonempty,
+  evidence_type: z.enum(EVIDENCE_TYPES),
+  stage: z.enum(['self_check', 'independent_qa']),
+  reason: nonempty.optional(),
+});
+
+export const implementationPlanSchema = z.strictObject({
+  schema_version: z.literal(1),
+  task_id: taskIdSchema,
+  round: positive,
+  planner_agent_id: nonempty,
+  contract_sha256: sha256,
+  objective: nonempty,
+  entry_point: nonempty,
+  target_paths: z.array(nonempty).min(1),
+  steps: z.array(nonempty).min(1),
+  preserve: z.array(nonempty),
+  references: z.array(nonempty),
+  asset_notes: z.array(nonempty),
+  checks: z.array(planCheckSchema).min(1),
+});
+
+const selfCheckSchema = z.discriminatedUnion('status', [
+  z.strictObject({ id: nonempty, status: z.literal('PASS'), evidence_path: nonempty, reason: nonempty.optional() }),
+  z.strictObject({ id: nonempty, status: z.enum(['FAIL', 'BLOCKED']), evidence_path: nonempty.optional(), reason: nonempty }),
+]);
+
 export const agentReportSchema = z.strictObject({
   task_id: taskIdSchema,
   round: positive,
@@ -165,6 +200,8 @@ export const agentReportSchema = z.strictObject({
   evidence_requirements: z.array(z.strictObject({
     requirement: nonempty, path: nonempty,
   })).optional(),
+  plan_sha256: sha256.optional(),
+  self_checks: z.array(selfCheckSchema).optional(),
   changed_files: z.array(nonempty),
   commit: nonempty.nullable(),
   next_action: z.enum(NEXT_ACTIONS),
@@ -173,6 +210,7 @@ export const agentReportSchema = z.strictObject({
 });
 
 export type TaskContract = z.infer<typeof taskContractSchema>;
+export type ImplementationPlan = z.infer<typeof implementationPlanSchema>;
 export type AgentReport = z.infer<typeof agentReportSchema>;
 export type RequirementContract = z.infer<typeof requirementContractSchema>;
 export type FigmaResourceManifest = z.infer<typeof figmaResourceManifestSchema>;
@@ -291,6 +329,7 @@ export function validateAgentReport(input: unknown, context: ReportContext): Age
     ...report.evidence.map(item => item.path), ...report.commands.map(item => item.log_path),
     ...(report.acceptance_results ?? []).map(item => item.evidence_path),
     ...(report.evidence_requirements ?? []).map(item => item.path),
+    ...(report.self_checks ?? []).flatMap(item => item.evidence_path ? [item.evidence_path] : []),
   ]) {
     if (!evidenceExists(context.resourcesDir, path)) {
       throw new Error(`Evidence file is missing or outside Resources: ${path}`);
