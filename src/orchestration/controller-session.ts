@@ -10,7 +10,9 @@ const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
 export function controllerCommand(stateRoot: string) {
   const configured = process.env.KEPLER_LOOP_CLI?.trim();
   const bundled = resolve(packageRoot, 'dist/index.js');
-  const command = configured || (existsSync(bundled) ? `node ${quote(bundled)}` : `npm --prefix ${quote(packageRoot)} run dev --`);
+  const configuredBundle = configured?.match(/(?:node\s+)?['"]?([^'"\s]+\/dist\/index\.js)['"]?/i)?.[1];
+  const usableConfigured = configured && (!configuredBundle || existsSync(configuredBundle));
+  const command = usableConfigured ? configured : (existsSync(bundled) ? `node ${quote(bundled)}` : `npm --prefix ${quote(packageRoot)} run dev --`);
   return `${command} --controller-root ${quote(stateRoot)}`;
 }
 
