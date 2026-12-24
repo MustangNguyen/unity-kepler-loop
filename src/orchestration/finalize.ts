@@ -16,13 +16,16 @@ export function assertNoAgentLocks(db: DatabaseSync, taskId: string) {
   }
 }
 
-export function reviewBatch(db: DatabaseSync, taskId: string, round: number, resources: string) {
+export function reviewBatch(db: DatabaseSync, taskId: string, round: number, resources: string, check?: () => void) {
   const task = getTask(db, taskId)!;
   if (task.current_round !== round || !['EXECUTING', 'COLLECTING', 'REVIEWING'].includes(task.status)) {
     throw new Error('Start and confirm the current batch before collecting reports.');
   }
   assertNoAgentLocks(db, taskId);
-  const reports = collectReports(db, taskId, round, resources);
+  const reports = collectReports(db, taskId, round, resources, check && (() => {
+    assertNoAgentLocks(db, taskId);
+    check();
+  }));
   if (task.status === 'EXECUTING') transitionTask(db, taskId, 'COLLECTING', 'reports requested', 'controller');
   if (getTask(db, taskId)?.status === 'COLLECTING') transitionTask(db, taskId, 'REVIEWING', 'reports collected', 'controller');
   const verdict = calculateVerdict(reports);
@@ -35,7 +38,7 @@ export function reviewBatch(db: DatabaseSync, taskId: string, round: number, res
   return { reports, verdict, task: getTask(db, taskId)! };
 }
 
-function contractDigest(contract: TaskContract) {
+export function contractDigest(contract: TaskContract) {
   return createHash('sha256').update(JSON.stringify(contract)).digest('hex');
 }
 

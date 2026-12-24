@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { validateAgentReport, type AgentReport } from '../validation/schemas.js';
 import { appendEvent } from '../state/events.js';
 
-interface Run {
+export interface ReportRun {
   id: string;
   agent_id: string;
   role: AgentReport['role'];
@@ -21,7 +21,7 @@ function pathsInside(root: string, file: string) {
   return subpath !== '' && subpath !== '..' && !subpath.startsWith(`..${sep}`) && !isAbsolute(subpath);
 }
 
-function resourceFile(resourcesDir: string, path: string) {
+export function resourceFile(resourcesDir: string, path: string) {
   try {
     const root = resolve(resourcesDir);
     const logical = resolve(root, path);
@@ -73,12 +73,32 @@ export function calculateVerdict(reports: AgentReport[], requiredAgents = report
   };
 }
 
-export function collectReports(db: DatabaseSync, taskId: string, round: number, resourcesDir = 'resources'): AgentReport[] {
+export function readRunReport(run: ReportRun, taskId: string, round: number, resourcesDir: string) {
+  if (!run.session_id) throw new Error(`Agent session is not confirmed: ${run.agent_id}`);
+  let input: unknown;
+  try { input = JSON.parse(readFileSync(resourceFile(resourcesDir, run.report_path).physical, 'utf8')); }
+  catch { throw new Error(`Missing or invalid report: ${run.report_path}`); }
+  const report = validateAgentReport(input, { taskId, round, agentId: run.agent_id, resourcesDir });
+  if (report.role !== run.role) throw new Error(`Report role does not match the run: ${run.agent_id}`);
+  if (['ba', 'planner', 'tester', 'reviewer'].includes(run.role) && report.changed_files.length) {
+    throw new Error(`Read-only role reported changed files: ${run.agent_id}`);
+  }
+  if (new Set(report.findings.map(finding => finding.id)).size !== report.findings.length) {
+    throw new Error(`Duplicate finding ID in report: ${run.agent_id}`);
+  }
+  const evidence = evidenceFor(report, resourcesDir);
+  const revision = report.revision ?? 1;
+  const digest = sha256(JSON.stringify({ report, evidence }));
+  return { report, evidence, revision, digest };
+}
+
+export function collectReports(db: DatabaseSync, taskId: string, round: number, resourcesDir = 'resources', check?: () => void): AgentReport[] {
   const roundId = `${taskId}-round-${round}`;
   db.exec('BEGIN IMMEDIATE');
   try {
+    check?.();
     const runs = db.prepare(`SELECT id,agent_id,role,report_path,session_id FROM agent_runs
-      WHERE task_id=? AND round_id=? ORDER BY agent_id`).all(taskId, roundId) as unknown as Run[];
+      WHERE task_id=? AND round_id=? ORDER BY agent_id`).all(taskId, roundId) as unknown as ReportRun[];
     if (!runs.length) throw new Error('No agent runs found');
 
     // Keep accepted revisions in the event stream; no schema migration for pre-existing databases.
@@ -90,21 +110,7 @@ export function collectReports(db: DatabaseSync, taskId: string, round: number, 
     }
 
     const entries = runs.map(run => {
-      if (!run.session_id) throw new Error(`Agent session is not confirmed: ${run.agent_id}`);
-      let input: unknown;
-      try { input = JSON.parse(readFileSync(resourceFile(resourcesDir, run.report_path).physical, 'utf8')); }
-      catch { throw new Error(`Missing or invalid report: ${run.report_path}`); }
-      const report = validateAgentReport(input, { taskId, round, agentId: run.agent_id, resourcesDir });
-      if (report.role !== run.role) throw new Error(`Report role does not match the run: ${run.agent_id}`);
-      if (['ba', 'planner', 'tester', 'reviewer'].includes(run.role) && report.changed_files.length) {
-        throw new Error(`Read-only role reported changed files: ${run.agent_id}`);
-      }
-      if (new Set(report.findings.map(finding => finding.id)).size !== report.findings.length) {
-        throw new Error(`Duplicate finding ID in report: ${run.agent_id}`);
-      }
-      const evidence = evidenceFor(report, resourcesDir);
-      const revision = report.revision ?? 1;
-      const digest = sha256(JSON.stringify({ report, evidence }));
+      const { report, evidence, revision, digest } = readRunReport(run, taskId, round, resourcesDir);
       const previous = accepted.get(run.id);
       if (previous && digest !== previous.digest && revision <= previous.revision) {
         throw new Error(`Changed report or evidence requires a higher revision: ${run.agent_id}`);

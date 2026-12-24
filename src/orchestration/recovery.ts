@@ -19,6 +19,7 @@ interface RecoveryRunRow {
   role: string;
   status: string;
   session_id: string | null;
+  lock_owner: 'agent' | 'controller';
   report_path: string | null;
   retry_count: number;
   updated_at: string;
@@ -50,7 +51,7 @@ function readPlan(db: DatabaseSync, taskId?: string): RecoveryTask[] {
     const active_locks = db.prepare('SELECT round, agent_id, mode FROM workspace_locks WHERE task_id=? ORDER BY round, agent_id')
       .all(task.id) as unknown as RecoveryTask['active_locks'];
     const rows = db.prepare(`
-      SELECT a.id, a.agent_id, a.role, a.status, a.session_id, a.report_path, a.retry_count, a.updated_at
+      SELECT a.id, a.agent_id, a.role, a.status, a.session_id, a.lock_owner, a.report_path, a.retry_count, a.updated_at
       FROM agent_runs a JOIN rounds r ON r.id=a.round_id
       WHERE a.task_id=? AND r.number=? ORDER BY a.agent_id
     `).all(task.id, task.current_round) as unknown as RecoveryRunRow[];

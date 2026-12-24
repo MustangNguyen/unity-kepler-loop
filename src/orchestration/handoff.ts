@@ -1,0 +1,359 @@
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { posix, resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { appendEvent } from '../state/events.js';
+import { getTask } from '../state/state-machine.js';
+import { implementationPlanSchema, type TaskContract, type ImplementationPlan } from '../validation/schemas.js';
+import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
+import { contractDigest } from './finalize.js';
+import { calculateVerdict, readRunReport, resourceFile, type ReportRun } from './verdict.js';
+
+type Stage = 'PLAN' | 'IMPLEMENT' | 'QA' | 'COLLECT';
+type Gate = 'PLAN' | 'IMPLEMENT';
+type Status = 'READY' | 'WAITING' | 'REWORK' | 'BLOCKED';
+type Run = ReportRun & { status: string };
+type Result = { stage: Stage; status: Status; reason?: string; agent_id?: string };
+type Receipt = {
+  round: number; stage: Gate; agent_id: string; digest: string; revision: number;
+  report_path: string; report_sha256: string; fingerprint: string;
+  plan_path: string; plan_sha256: string; status: Status;
+};
+type Context = { taskId: string; round: number; resources: string; contract: TaskContract };
+
+export function enableStagedWorkflow(db: DatabaseSync, taskId: string, firstRound = 1) {
+  appendEvent(db, taskId, 'HANDOFF_WORKFLOW_ENABLED', { version: 1, first_round: firstRound });
+}
+
+export function isStagedWorkflow(db: DatabaseSync, taskId: string, round?: number) {
+  return !!db.prepare(`SELECT 1 FROM events WHERE task_id=? AND event_type='HANDOFF_WORKFLOW_ENABLED'
+    AND (? IS NULL OR COALESCE(json_extract(payload,'$.first_round'),1) <= ?) LIMIT 1`).get(taskId, round ?? null, round ?? null);
+}
+
+function runs(db: DatabaseSync, { taskId, round }: Context) {
+  return db.prepare('SELECT id,agent_id,role,status,report_path,session_id FROM agent_runs WHERE round_id=? ORDER BY agent_id')
+    .all(`${taskId}-round-${round}`) as unknown as Run[];
+}
+
+function receipt(db: DatabaseSync, { taskId, round }: Context, stage: Gate, inherit = false): Receipt | undefined {
+  const op = inherit ? '<=' : '=';
+  const item = db.prepare(`SELECT payload FROM events WHERE task_id=? AND event_type='HANDOFF_RECEIPT'
+    AND json_extract(payload,'$.round') ${op} ? AND json_extract(payload,'$.stage')=?
+    ORDER BY CAST(json_extract(payload,'$.round') AS INTEGER) DESC,id DESC LIMIT 1`).get(taskId, round, stage);
+  return item && JSON.parse(String(item.payload));
+}
+
+function fileJson(root: string, path: string) {
+  return JSON.parse(readFileSync(resourceFile(root, path).physical, 'utf8'));
+}
+
+function currentFile(root: string, path: string, digest: string) {
+  try { return digestFile(resourceFile(root, path).physical) === digest; }
+  catch { return false; }
+}
+
+function fingerprint(db: DatabaseSync, c: Context) {
+  return workspaceFingerprint(getTask(db, c.taskId)!.workspace!, c.contract.repository.target_paths);
+}
+
+function sameReport(db: DatabaseSync, c: Context, accepted: Receipt) {
+  try {
+    const run = runs(db, { ...c, round: accepted.round }).find(item => item.agent_id === accepted.agent_id);
+    return !!run && readRunReport(run, c.taskId, accepted.round, c.resources).digest === accepted.digest;
+  } catch { return false; }
+}
+
+function validPlan(db: DatabaseSync, c: Context, accepted?: Receipt): accepted is Receipt {
+  return accepted?.status === 'READY' && currentFile(c.resources, accepted.plan_path, accepted.plan_sha256) &&
+    sameReport(db, c, accepted);
+}
+
+function validWriter(db: DatabaseSync, c: Context, plan: Receipt, accepted?: Receipt): accepted is Receipt {
+  return accepted?.status === 'READY' && accepted.plan_sha256 === plan.plan_sha256 &&
+    sameReport(db, c, accepted) && accepted.fingerprint === fingerprint(db, c);
+}
+
+function roundView(db: DatabaseSync, c: Context) {
+  const slots = runs(db, c);
+  const planner = slots.find(run => run.role === 'planner');
+  const writer = slots.find(run => run.role === 'implementer');
+  const plan = receipt(db, c, 'PLAN', !planner);
+  const implementation = receipt(db, c, 'IMPLEMENT', !writer);
+  const qa = slots.filter(run => run.role === 'tester' || run.role === 'reviewer');
+  return { slots, planner, writer, plan, implementation, qa };
+}
+
+function stageView(db: DatabaseSync, c: Context) {
+  const view = roundView(db, c);
+  const { planner, writer, qa, plan, implementation } = view;
+  if (view.slots.some(run => run.role === 'integrator')) return { ...view, stage: 'COLLECT' as const, permitted: view.slots };
+  const mutable = plan?.status !== 'READY';
+  if (!validPlan(db, c, plan)) {
+    return { ...view, stage: 'PLAN' as const, permitted: planner && mutable ? [planner] : [] };
+  }
+  if (!validWriter(db, c, plan, implementation)) return { ...view, stage: 'IMPLEMENT' as const, permitted: writer ? [writer] : [] };
+  return { ...view, stage: qa.length ? 'QA' as const : 'COLLECT' as const, permitted: qa };
+}
+
+export function handoffLaunch(db: DatabaseSync, c: Context) {
+  const view = stageView(db, c);
+  return { stage: view.stage, launchable: view.permitted.map(run => run.agent_id) };
+}
+
+export function assertHandoffSlot(db: DatabaseSync, c: Context, agentId: string, requireSession: boolean) {
+  const task = getTask(db, c.taskId);
+  if (!task || task.current_round !== c.round || !['DISPATCHING', 'EXECUTING'].includes(task.status)) {
+    throw new Error('HANDOFF_NOT_READY: slot is not in the current execution round.');
+  }
+  const { stage, permitted } = stageView(db, c);
+  const run = permitted.find(item => item.agent_id === agentId);
+  if (!run) throw new Error(`HANDOFF_NOT_READY: ${stage} does not authorize ${agentId}; the plan or checkout proof may have changed.`);
+  if (requireSession && !run.session_id) throw new Error('HANDOFF_WAITING: Controller has not recorded this session yet.');
+}
+
+function inScope(path: string, targets: string[]) {
+  if (posix.isAbsolute(path) || path.includes('\\') || path.split('/').includes('..')) return false;
+  const file = posix.normalize(path).replace(/\/$/, '');
+  return targets.some(target => {
+    const dir = posix.normalize(target).replace(/\/$/, '');
+    return dir === '.' || file === dir || file.startsWith(dir + '/');
+  });
+}
+
+function requiredChecks(db: DatabaseSync, c: Context, plan: ImplementationPlan) {
+  const checks = plan.checks.filter(check => check.stage === 'self_check');
+  if (c.round === 1) return checks;
+  // Narrow a repair only when every failed finding names a known criterion.
+  // Retry of an environmental blocker or an unclassified finding runs the full list.
+  const previous = { ...c, round: c.round - 1 };
+  const failed = runs(db, previous).filter(run => run.status === 'FAIL');
+  if (!failed.length) return checks;
+  const ids = new Set<string>();
+  const known = new Set(c.contract.acceptance_criteria.map(item => item.id));
+  try {
+    for (const run of failed) {
+      const { report, digest } = readRunReport(run, c.taskId, previous.round, c.resources);
+      const accepted = db.prepare(`SELECT json_extract(payload,'$.digest') AS digest FROM events
+        WHERE task_id=? AND event_type='REPORT_ACCEPTED' AND json_extract(payload,'$.run_id')=? ORDER BY id DESC LIMIT 1`)
+        .get(c.taskId, run.id);
+      if (accepted?.digest !== digest) return checks;
+      if (!report.findings.length || report.commands.some(command => command.exit_code !== 0)) return checks;
+      for (const finding of report.findings) {
+        const names = `${finding.message} ${finding.suggested_action}`.split(/[^a-zA-Z0-9_-]+/).filter(word => known.has(word));
+        if (!names.length) return checks;
+        names.forEach(id => ids.add(id));
+      }
+    }
+  } catch { return checks; }
+  if ([...ids].some(id => !checks.some(check => check.acceptance_ids.includes(id)))) return checks;
+  return checks.filter(check => check.acceptance_ids.some(id => ids.has(id)));
+}
+
+export function handoffInstruction(db: DatabaseSync, c: Context, run: { role: string; report_path: string }) {
+  if (run.role === 'planner') return [
+    `Write the implementation plan at ${planPath(run.report_path)} using ${resolve(c.resources, 'workflow/implementation-plan.schema.json')}.`,
+    `Set contract_sha256 to ${contractDigest(c.contract)}. Include the UI entry point, scope, steps, what to preserve, design references, asset notes and checks.`,
+    'Cover each required acceptance criterion; explain any criterion left entirely to independent QA.',
+    'List the plan in this run report as log evidence. Submit PASS only with a complete plan, then release your lock.',
+  ].join(' ');
+  const plan = receipt(db, c, 'PLAN', true);
+  const links = plan ? `Read accepted plan ${plan.plan_path} (SHA-256 ${plan.plan_sha256}) and Planner report ${plan.report_path}.` : '';
+  if (run.role === 'implementer') {
+    const checks = plan ? requiredChecks(db, c, implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path))) : [];
+    return [
+    links,
+    'Implement only the approved scope. Obtain a Unity lock before using the Unity Editor or Unity MCP.',
+    `Run these required self_checks on the actual application flow: ${checks.map(check => check.id).join(', ')}. Fix in-scope failures in this session and rerun the affected checks.`,
+    'Use the approved references and viewport for visual checks. Save your self-check captures and logs separately from official Visual QA output.',
+    'Write the report with plan_sha256, self_checks and registered evidence before unlocking. Report FAIL or BLOCKED on an unmet check; on resubmission increment revision.',
+    ].join(' ');
+  }
+  const writer = receipt(db, c, 'IMPLEMENT', true);
+  return `${links} Read the Implementer self-check report ${writer?.report_path ?? ''} and its evidence. Verify independently; do not treat the self-check as the QA verdict.`;
+}
+
+const planPath = (reportPath: string) => reportPath.replace(/\.json$/, '.plan.json');
+
+function snapshot(db: DatabaseSync, c: Context, run: Run, checkFingerprint: boolean) {
+  const path = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, `${run.agent_id}.workspace.json`);
+  const proof = fileJson(c.resources, path);
+  const workspace = getTask(db, c.taskId)!.workspace!;
+  if (proof.workspace?.path !== workspace.path || proof.workspace?.branch !== workspace.branch ||
+      proof.report_sha256 !== digestFile(resourceFile(c.resources, run.report_path).physical)) {
+    throw new Error(`Report changed or was not submitted before unlock: ${run.report_path}`);
+  }
+  if (typeof proof.fingerprint !== 'string' || (checkFingerprint && proof.fingerprint !== fingerprint(db, c))) {
+    throw new Error(`Checkout changed after ${run.role} recorded its proof.`);
+  }
+  return proof as { fingerprint: string; report_sha256: string; qa_basis?: string };
+}
+
+function validatePlan(c: Context, run: Run, entry: ReturnType<typeof readRunReport>) {
+  const path = planPath(run.report_path);
+  const file = resourceFile(c.resources, path);
+  const plan = implementationPlanSchema.parse(fileJson(c.resources, path));
+  if (!entry.evidence.some(item => item.type === 'log' && item.path === file.path)) throw new Error('Planner report must list the plan as log evidence.');
+  if (plan.task_id !== c.taskId || plan.round !== c.round || plan.planner_agent_id !== run.agent_id || plan.contract_sha256 !== contractDigest(c.contract)) {
+    throw new Error('Plan does not match task, round, Planner or approved contract.');
+  }
+  if (c.contract.design_reference?.required && !plan.references.length) throw new Error('Plan requires approved design references.');
+  if (plan.target_paths.some(path => !inScope(path, c.contract.repository.target_paths))) throw new Error('Plan target is outside approved scope.');
+  if (new Set(plan.checks.map(check => check.id)).size !== plan.checks.length) throw new Error('Duplicate check ID in plan.');
+  if (!plan.checks.some(check => check.stage === 'self_check')) throw new Error('Plan requires at least one self-check.');
+  const criteria = c.contract.acceptance_criteria;
+  for (const check of plan.checks) {
+    if (check.acceptance_ids.some(id => !criteria.some(criterion => criterion.id === id))) throw new Error(`Unknown acceptance criterion in check ${check.id}.`);
+    const method = check.method;
+    if (method.kind === 'command' && !c.contract.validation_commands.some(command => command.name === method.name)) {
+      throw new Error(`Unknown contract command in check ${check.id}.`);
+    }
+  }
+  for (const criterion of criteria.filter(item => item.required)) {
+    const checks = plan.checks.filter(check => check.acceptance_ids.includes(criterion.id));
+    if (!checks.length || (!checks.some(check => check.stage === 'self_check') && checks.some(check => !check.reason))) {
+      throw new Error(`Required criterion ${criterion.id} needs a check and a reason if it is left to independent QA.`);
+    }
+  }
+  return { plan_path: path, plan_sha256: digestFile(file.physical) };
+}
+
+function validateChecks(db: DatabaseSync, c: Context, run: Run, entry: ReturnType<typeof readRunReport>, accepted: Receipt) {
+  const plan = implementationPlanSchema.parse(fileJson(c.resources, accepted.plan_path));
+  if (entry.report.plan_sha256 !== accepted.plan_sha256) throw new Error('Implementer report does not match the accepted plan digest.');
+  if (entry.report.changed_files.some(path => !inScope(path, c.contract.repository.target_paths))) throw new Error('Implementer reported changes outside approved scope.');
+  const checks = entry.report.self_checks ?? [];
+  const expected = requiredChecks(db, c, plan);
+  if (new Set(checks.map(check => check.id)).size !== checks.length || checks.some(check => !expected.some(item => item.id === check.id))) {
+    throw new Error('Duplicate or unknown self-check ID.');
+  }
+  for (const check of expected) {
+    const result = checks.find(item => item.id === check.id);
+    if (result?.status !== 'PASS' || !result.evidence_path) throw new Error(`Missing passing self-check ${check.id} in ${run.report_path}.`);
+    const artifact = resourceFile(c.resources, result.evidence_path);
+    if (!entry.report.evidence.some(item => item.type === check.evidence_type && resourceFile(c.resources, item.path).path === artifact.path)) {
+      throw new Error(`Self-check ${check.id} needs registered ${check.evidence_type} evidence.`);
+    }
+    if (check.method.kind === 'command') {
+      const name = check.method.name;
+      const approved = c.contract.validation_commands.find(item => item.name === name)!;
+      if (!entry.report.commands.some(item => item.command === approved.command && item.exit_code === 0 &&
+          item.duration_ms <= approved.timeout_seconds * 1000 && resourceFile(c.resources, item.log_path).path === artifact.path)) {
+        throw new Error(`Self-check ${check.id} must show the passing approved command and its log.`);
+      }
+    }
+  }
+}
+
+export function checkHandoff(db: DatabaseSync, c: Context): Result {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const task = getTask(db, c.taskId);
+    if (!task || task.current_round !== c.round || !['DISPATCHING', 'EXECUTING'].includes(task.status)) {
+      throw new Error('Handoff requires the current active execution round.');
+    }
+    let view = stageView(db, c);
+    while (view.stage === 'PLAN' || view.stage === 'IMPLEMENT') {
+      const stage = view.stage;
+      const run = view.permitted[0];
+      const stop = (status: Status, reason: string): Result => ({ stage, status, reason, agent_id: run?.agent_id });
+      let result: Result | undefined;
+      if (run && ['QUEUED', 'PREPARED'].includes(run.status) && !run.session_id) {
+        const ready = { stage, status: 'READY' as const };
+        saveResult(db, c, ready);
+        db.exec('COMMIT');
+        return ready;
+      }
+      if (!run) result = stop('BLOCKED', stage === 'PLAN' && view.plan?.status === 'READY'
+        ? 'The accepted plan or its report/evidence changed. Restore the accepted artifacts before continuing.'
+        : `No ${stage} slot in this round and the inherited plan or checkout proof is unavailable or changed.`);
+      else if (!run.session_id || !existsSync(run.report_path) ||
+          db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? LIMIT 1').get(c.taskId)) {
+        result = stop('WAITING', 'Waiting for confirmed session, report and lock release.');
+      } else {
+        let attempt: Receipt | undefined;
+        try {
+          const entry = readRunReport(run, c.taskId, c.round, c.resources);
+          const verdict = calculateVerdict([entry.report]).status;
+          // A session blocked before locking cannot produce an unlock snapshot.
+          if (verdict === 'BLOCKED') {
+            const path = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, `${run.agent_id}.workspace.json`);
+            if (!existsSync(path)) {
+              const blocked = stop('BLOCKED', entry.report.summary);
+              saveResult(db, c, blocked);
+              db.exec('COMMIT');
+              return blocked;
+            }
+          }
+          const proof = snapshot(db, c, run, true);
+          const before = receipt(db, c, stage);
+          if (before && (before.digest !== entry.digest || before.fingerprint !== proof.fingerprint) && entry.revision <= before.revision) {
+            throw new Error('Changed handoff requires a higher report revision.');
+          }
+          const selfChecks = entry.report.self_checks ?? [];
+          const status = verdict === 'BLOCKED' || selfChecks.some(item => item.status === 'BLOCKED') ? 'BLOCKED'
+            : verdict === 'FAIL' || selfChecks.some(item => item.status === 'FAIL') ? 'REWORK' : 'READY';
+          attempt = {
+            round: c.round, stage, agent_id: run.agent_id, digest: entry.digest, revision: entry.revision,
+            report_path: run.report_path, report_sha256: proof.report_sha256, fingerprint: proof.fingerprint,
+            plan_path: view.plan?.plan_path ?? planPath(run.report_path), plan_sha256: view.plan?.plan_sha256 ?? '',
+            status,
+          };
+          if (status !== 'READY') {
+            const failures = selfChecks.filter(item => item.status !== 'PASS').map(item => `${item.id}: ${item.reason ?? item.status}`);
+            result = stop(status, [entry.report.summary, ...failures].join(' '));
+          } else if (stage === 'PLAN') Object.assign(attempt, validatePlan(c, run, entry));
+          else validateChecks(db, c, run, entry, view.plan!);
+        } catch (error) {
+          result = stop('REWORK', error instanceof Error ? error.message : String(error));
+          if (attempt) attempt.status = 'REWORK';
+        }
+        if (attempt && JSON.stringify(attempt) !== JSON.stringify(receipt(db, c, stage))) {
+          appendEvent(db, c.taskId, 'HANDOFF_RECEIPT', attempt);
+        }
+      }
+      if (result) {
+        saveResult(db, c, result);
+        db.exec('COMMIT');
+        return result;
+      }
+      view = stageView(db, c);
+    }
+    const result = { stage: view.stage, status: 'READY' as const };
+    saveResult(db, c, result);
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function saveResult(db: DatabaseSync, c: Context, result: Result) {
+  if (JSON.stringify(result) !== JSON.stringify(handoffStatus(db, c.taskId, c.round))) {
+    appendEvent(db, c.taskId, 'HANDOFF_STATUS', { round: c.round, ...result });
+  }
+}
+
+export function handoffStatus(db: DatabaseSync, taskId: string, round: number): Result | undefined {
+  const row = db.prepare(`SELECT payload FROM events WHERE task_id=? AND event_type='HANDOFF_STATUS'
+    AND json_extract(payload,'$.round')=? ORDER BY id DESC LIMIT 1`).get(taskId, round);
+  if (!row) return undefined;
+  const { round: _round, ...result } = JSON.parse(String(row.payload));
+  return result;
+}
+
+export function qaBasis(db: DatabaseSync, c: Context) {
+  const { stage, plan, implementation } = stageView(db, c);
+  if (stage !== 'QA' || !plan || !implementation) throw new Error('HANDOFF_NOT_READY: checkout or accepted handoff changed during QA.');
+  return createHash('sha256').update(JSON.stringify([plan, implementation])).digest('hex');
+}
+
+export function assertHandoffCollect(db: DatabaseSync, c: Context) {
+  const view = stageView(db, c);
+  if (view.stage !== 'QA' && view.stage !== 'COLLECT') throw new Error(`HANDOFF_NOT_READY: ${view.stage} proof is missing or checkout/report changed.`);
+  for (const run of view.qa) {
+    if (!run.session_id) throw new Error(`QA session is not confirmed: ${run.agent_id}`);
+    const proof = snapshot(db, c, run, true);
+    if (proof.qa_basis !== qaBasis(db, c)) throw new Error(`QA proof for ${run.agent_id} belongs to an older handoff; rerun its checks.`);
+  }
+}
