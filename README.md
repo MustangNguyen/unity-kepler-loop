@@ -69,3 +69,16 @@ kepler-loop asset-audit --project PROJECT_PATH --controller-root CONTROLLER_ROOT
 ```
 
 The index uses byte SHA-256, normalized RGBA/SVG fingerprints, deterministic pixel comparison at `0.9995`, candidate keys, incremental mtime/size caching, and atomic registry writes under `state/projects/<repo-id>/`.
+
+## Visual QA gate
+
+UI contracts with `design_reference.required: true` must define `visual_qa.cases` (or `visual_qa_cases`). The vendored tool lives under `tools/visual_qa/`; runtime never reads another Unity checkout.
+
+```bash
+kepler-loop visual-qa preflight --task TASK_ID
+kepler-loop visual-qa compare --task TASK_ID --case CASE_ID --round 1
+kepler-loop visual-qa batch --task TASK_ID --round 1
+kepler-loop visual-qa status --task TASK_ID
+```
+
+Each compare writes normalized `report.json`, `report.md`, diff and heatmap under `resources/tasks/TASK_ID/evidence/round-N/visual-qa/CASE_ID/`. Collection and integration block until every required case has a passing report.
