@@ -177,6 +177,8 @@ resources/
 - **Repairer:** sửa các finding được giao với write lock trên cùng checkout, chạy lại validation.
 - **Integrator:** đọc reports, hoàn thiện thay đổi trên cùng checkout với write lock, chạy final validation và tạo evidence manifest.
 
+Workflow UI mới có hai cổng bổ sung: [Bàn giao kế hoạch và tự kiểm trước QA](IMPLEMENTATION_HANDOFF_SPEC.md).
+
 ## Agent report
 
 Mọi agent phải ghi JSON có các field:

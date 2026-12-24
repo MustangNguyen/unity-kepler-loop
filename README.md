@@ -25,7 +25,7 @@ All sessions use the same path and branch. Unity kepler loop reads Git metadata 
 
 Readers can share a checkout. Writes and Unity are exclusive on that checkout; the Unity lock is also shared across checkouts using the same controller database. Testers reserve Unity by default. Other roles must pass `--unity` if they will use Editor or Unity MCP. Locks are cooperative and held in SQLite until the agent releases its token after it finishes. If a session ends unexpectedly, confirm it is idle before releasing its token; a restart does not clear leases.
 
-- `--adapter manual` (default): prepares dispatch files. The batch stays in `DISPATCHING` until the Controller records Kepler session IDs.
+- `--adapter manual` (default): prepares dispatch files. The Controller records the native Kepler session IDs after launch.
 - `--adapter mock`: simulates sessions for local tests.
 - `--adapter kepler`: directs the user to the in-session Controller. Direct launch from the shell needs a supported external interface.
 
@@ -49,6 +49,26 @@ The manifest returns `RESOLVED`, `AMBIGUOUS`, `BLOCKED`, `PENDING`, or `NOT_REQU
 Controller recovery reads persisted phase and session IDs for the current round. Use those IDs to reconcile in Kepler; it does not mark sessions stale solely because the process restarted, release live locks, or start replacement sessions on its own.
 
 The full CLI workflow is covered by local tests with simulated Kepler session receipts. Try [the sample ticket](examples/sample-ticket.md) from an existing checkout in Kepler. A live run starting real sessions is still required to accept MVP-3; the one manual Start in Kepler remains necessary.
+
+## UI plan and self-check handoff
+
+New tasks bootstrapped with `controller --ui` use staged execution. When `retry-blocked` retries a legacy round with a blocked Implementer, the next round starts with a fresh Planner handoff. The CLI returns the new launchable slots and the commands to record sessions and advance the handoff.
+
+1. **Planner:** record the UI entry point, implementation steps, behavior to preserve, design and asset references, and a checklist. Save the plan in the round’s report directory and link it from the Planner report.
+2. **Implementer:** read the plan linked from the prompt, run its required self-checks on the affected UI, fix any issues within scope, then report the results and evidence before releasing the workspace lock.
+3. **Tester and Reviewer:** start after the handoff passes. They still verify the implementation independently. Self-check evidence does not replace the required Visual QA reports.
+
+The generated Controller prompt walks through the commands. In a staged round, update `session-receipt-round-N.json` with the real slot-to-session ID mappings and call `record-sessions TASK_ID --round N` after each launch. A receipt may contain only the newly launched slots. After Planner or Implementer submits its report and releases its lock, run:
+
+```bash
+kepler-loop handoff-check TASK_ID --round N --adapter manual
+```
+
+`READY` permits the returned stage. Use its manifest and the CLI’s `launchable` slot list, then run `workspace-check` before each launch. `WAITING` means the current handoff is not yet available. On `REWORK` or `BLOCKED`, resolve the named issue in the current slot and resubmit the report with a higher revision. `recover TASK_ID` helps reconcile existing sessions after a Controller restart. See the [implementation spec](IMPLEMENTATION_HANDOFF_SPEC.md) for the full handoff rules.
+
+New staged Kepler rounds and their Integrator use Controller-owned locks. The generated manifest marks these actions with `lock_owner=controller`. The agent reports `LEASE_READY` with its checkout, branch, and a fresh request UUID. The Controller uses the native inbox sender ID and the recorded session receipt to grant a lock with `controller-lock`, then sends the grant to that session. After the agent saves its report and stops work, the Controller handles its `LEASE_DONE` with `controller-unlock`. Follow the `lease_instructions` returned by dispatch, handoff, retry, or integrate. Agent sessions still need read access to the approved inputs and write access to their reports and evidence.
+
+For `CONTROLLER_STORAGE_READONLY`, run `kepler-loop storage-check TASK_ID --controller-root CONTROLLER_ROOT` from the session that writes SQLite. This is the Controller for managed locks, or the agent for legacy locks. The probe checks journal creation with a rolled-back write.
 
 ## Figma asset resolver
 
