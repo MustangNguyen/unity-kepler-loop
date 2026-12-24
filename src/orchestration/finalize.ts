@@ -29,9 +29,10 @@ export function reviewBatch(db: DatabaseSync, taskId: string, round: number, res
   if (task.status === 'EXECUTING') transitionTask(db, taskId, 'COLLECTING', 'reports requested', 'controller');
   if (getTask(db, taskId)?.status === 'COLLECTING') transitionTask(db, taskId, 'REVIEWING', 'reports collected', 'controller');
   const verdict = calculateVerdict(reports);
-  const visualQa = visualQaGate(resolve(resources, '..', '..', '..'), taskId, resources);
+  const visualQa = visualQaGate(resolve(resources, '..', '..', '..'), taskId, resources, round);
   if (visualQa.status !== 'PASS') {
-    verdict.status = 'BLOCKED'; verdict.pass = false;
+    if (verdict.status === 'PASS') verdict.status = 'BLOCKED';
+    verdict.pass = false;
     (verdict as any).visual_qa = visualQa;
   }
   if (verdict.status === 'BLOCKED') transitionTask(db, taskId, 'BLOCKED', 'AGENT_BLOCKED', 'controller');
@@ -108,8 +109,8 @@ export function verifyIntegration(db: DatabaseSync, taskId: string, resources: s
       throw new Error('Integrator did not pass final validation.');
     }
     const contract = contractFor(db, resources, taskId);
-    const visualQa = visualQaGate(resolve(resources, '..', '..', '..'), taskId, resources);
-    if (visualQa.status !== 'PASS') throw new Error(`Visual QA gate ${visualQa.status}: ${JSON.stringify(visualQa.cases)}`);
+    const visualQa = visualQaGate(resolve(resources, '..', '..', '..'), taskId, resources, task.current_round - 1);
+    if (visualQa.status !== 'PASS') throw new Error(`Visual QA gate ${visualQa.status}: ${JSON.stringify(visualQa)}`);
     const provenance = validateAssetProvenance(resolve(resources, '..', '..', '..', 'state', 'projects', projectIdFor(task.workspace?.path ?? contract.repository.path)), task.workspace?.path ?? contract.repository.path, taskId);
     if (!provenance.valid) throw new Error(`Asset provenance validation failed: ${provenance.failures.join('; ')}`);
     const snapshotPath = resolve(resources, 'evidence', `round-${String(task.current_round).padStart(3, '0')}`, `${run.agent_id}.workspace.json`);

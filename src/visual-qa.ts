@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,16 +40,23 @@ const readJson = (path: string) => JSON.parse(readFileSync(path, 'utf8')) as any
 const taskRoot = (stateRoot: string, taskId: string) => resolve(stateRoot, 'resources/tasks', taskId);
 
 function requiredCases(contract: TaskContract, root: string): VisualQaCase[] {
-  const fromContract = (contract as any).visual_qa?.cases ?? (contract as any).visual_qa_cases;
+  const fromContract = contract.visual_qa?.cases ?? contract.visual_qa_cases;
+  if (fromContract?.length) return fromContract;
   const path = resolve(root, 'intake/visual-qa-cases.json');
   const fromFile = existsSync(path) ? readJson(path) : [];
-  return (Array.isArray(fromContract) ? fromContract : Array.isArray(fromFile) ? fromFile : []) as VisualQaCase[];
+  return Array.isArray(fromFile) ? fromFile : [];
 }
 function contractAt(stateRoot: string, taskId: string) {
   const path = resolve(taskRoot(stateRoot, taskId), 'intake/task-contract.json');
   if (!existsSync(path)) throw new Error(`Task contract not found: ${path}`);
   return { contract: taskContractSchema.parse(readJson(path)), root: taskRoot(stateRoot, taskId) };
 }
+export function visualQaRequired(contract: TaskContract, root: string) {
+  const requirement = resolve(root, 'intake/requirement-contract.json');
+  return contract.design_reference?.required ??
+    (existsSync(requirement) && readJson(requirement).design_reference?.required === true);
+}
+
 function caseAt(contract: TaskContract, root: string, id: string) {
   const item = requiredCases(contract, root).find(value => value.case_id === id || (value as any).figma_node_id === id);
   if (!item) throw new Error(`Visual QA case not found: ${id}`);
@@ -81,9 +88,9 @@ function baseResult(taskId: string, item: VisualQaCase, reference: string, imple
 }
 export function visualQaPreflight(stateRoot: string, taskId: string) {
   const { contract, root } = contractAt(stateRoot, taskId);
-  const required = !!(contract as any).design_reference?.required;
+  const required = visualQaRequired(contract, root);
   const cases = requiredCases(contract, root).filter(item => item.required !== false);
-  const result = { task_id: taskId, required, tool: resolve(toolRoot, 'visual_qa'), cases: cases.length, status: 'PASS' as VisualQaStatus, blocking_reasons: [] as string[] };
+  const result = { task_id: taskId, required, tool: resolve(toolRoot, 'visual_qa'), cases: cases.length, case_details: cases, status: 'PASS' as VisualQaStatus, blocking_reasons: [] as string[] };
   if (!required) return result;
   if (!existsSync(resolve(toolRoot, 'visual_qa/cli.py'))) result.blocking_reasons.push('Vendored visual_qa tool is missing.');
   if (toolCommand(['--help'], 30000).exitCode !== 0) result.blocking_reasons.push('Python/dependencies for visual_qa are unavailable.');
@@ -112,7 +119,7 @@ export function runVisualQaCompare(stateRoot: string, taskId: string, caseId: st
   const result = baseResult(taskId, item, reference, implementation); mkdirSync(out, { recursive: true });
   const refPath = logical(root, reference), implPath = logical(root, implementation);
   const manifestPath = resolve(root, 'intake/figma-resource-manifest.json');
-  if ((contract as any).design_reference?.required && (!existsSync(manifestPath) || readJson(manifestPath).status !== 'RESOLVED')) {
+  if (visualQaRequired(contract, root) && (!existsSync(manifestPath) || readJson(manifestPath).status !== 'RESOLVED')) {
     result.blocking_reason = 'Figma resource manifest is missing or not RESOLVED.';
     writeFileSync(resolve(out, 'report.json'), JSON.stringify(result, null, 2)); return result;
   }
@@ -124,8 +131,9 @@ export function runVisualQaCompare(stateRoot: string, taskId: string, caseId: st
     writeFileSync(resolve(out, 'report.json'), JSON.stringify(result, null, 2)); return result;
   }
   const config = resolve(out, 'thresholds.json'); writeFileSync(config, JSON.stringify({ pass_changed_fraction: item.thresholds.max_difference }));
-  const run = toolCommand(['compare', '--reference', refPath, '--implementation', implPath, '--output', out, '--config', config], overrides.timeoutMs ?? 300000);
   const rawPath = resolve(out, 'report.json');
+  rmSync(rawPath, { force: true });
+  const run = toolCommand(['compare', '--reference', refPath, '--implementation', implPath, '--output', out, '--config', config], overrides.timeoutMs ?? 300000);
   if (run.exitCode === 124) { result.blocking_reason = 'visual_qa timeout'; }
   else if (!existsSync(rawPath)) { result.blocking_reason = `visual_qa crashed: ${run.stderr || run.stdout}`; }
   else {
@@ -148,16 +156,35 @@ export function runVisualQaCompare(stateRoot: string, taskId: string, caseId: st
 }
 export function visualQaBatch(stateRoot: string, taskId: string, round = 1) {
   const { contract, root } = contractAt(stateRoot, taskId); const cases = requiredCases(contract, root).filter(item => item.required !== false);
+  if (visualQaRequired(contract, root) && !cases.length) throw new Error('No required visual QA cases found.');
   return cases.map(item => runVisualQaCompare(stateRoot, taskId, item.case_id, { round }));
 }
-export function visualQaStatus(stateRoot: string, taskId: string) {
-  const { contract, root } = contractAt(stateRoot, taskId); const cases = requiredCases(contract, root).filter(item => item.required !== false);
-  const reports = cases.map(item => { const path = resolve(root, 'evidence'); const matches = readdirSync(path, { withFileTypes: true, encoding: 'utf8' }).filter(entry => entry.isDirectory() && entry.name.startsWith('round-')).sort().map(entry => resolve(path, entry.name, 'visual-qa', item.case_id, 'report.json')).filter(existsSync); return { case_id: item.case_id, report: matches.at(-1), status: matches.length ? readJson(matches.at(-1)!).status : 'BLOCKED' }; });
-  return { task_id: taskId, required: !!(contract as any).design_reference?.required, status: reports.every(item => item.status === 'PASS') ? 'PASS' : 'BLOCKED', cases: reports };
+export function visualQaStatus(stateRoot: string, taskId: string, round?: number) {
+  return { task_id: taskId, ...visualQaGate(stateRoot, taskId, taskRoot(stateRoot, taskId), round) };
 }
-export function visualQaGate(stateRoot: string, taskId: string, resources: string) {
-  const { contract, root } = contractAt(stateRoot, taskId); if (!(contract as any).design_reference?.required) return { required: false, status: 'PASS' as const, cases: [] };
-  const cases = requiredCases(contract, root).filter(item => item.required !== false); const evidenceRoot = resolve(resources, 'evidence'); const rounds = existsSync(evidenceRoot) ? readdirSync(evidenceRoot, { withFileTypes: true, encoding: 'utf8' }).filter(entry => entry.isDirectory() && entry.name.startsWith('round-')).sort() : []; const reports = cases.map(item => { const dirs = rounds.map(round => resolve(evidenceRoot, round.name, 'visual-qa', item.case_id, 'report.json')).filter(existsSync); return dirs.length ? readJson(dirs.at(-1)!) : null; });
-  const status = reports.length === cases.length && reports.every(item => item?.status === 'PASS' && item.outputs?.diff_image && item.outputs?.heatmap && existsSync(resolve(root, item.outputs.diff_image)) && existsSync(resolve(root, item.outputs.heatmap))) ? 'PASS' : 'BLOCKED';
-  return { required: true, status, cases: reports.map((item, i) => ({ case_id: cases[i]?.case_id, status: item?.status ?? 'BLOCKED', blocking_reason: item?.blocking_reason ?? 'Visual QA report missing.' })) };
+
+export function visualQaGate(stateRoot: string, taskId: string, resources: string, round?: number) {
+  const { contract, root } = contractAt(stateRoot, taskId);
+  const required = visualQaRequired(contract, root);
+  if (!required) return { required, status: 'PASS' as const, cases: [] };
+
+  const evidence = resolve(resources, 'evidence');
+  const rounds = round === undefined
+    ? (existsSync(evidence) ? readdirSync(evidence, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && /^round-\d+$/.test(entry.name))
+      .map(entry => entry.name)
+      .sort((a, b) => Number(a.slice(6)) - Number(b.slice(6))) : [])
+    : [`round-${String(round).padStart(3, '0')}`];
+  const cases = requiredCases(contract, root).filter(item => item.required !== false).map(item => {
+    const report = rounds.map(name => resolve(evidence, name, 'visual-qa', item.case_id, 'report.json')).filter(existsSync).at(-1);
+    if (!report) return { case_id: item.case_id, status: 'BLOCKED', blocking_reason: 'Visual QA report missing.' };
+    const result: VisualQaResult = readJson(report);
+    const { diff_image, heatmap } = result.outputs ?? {};
+    if (result.status === 'PASS' && (!diff_image || !heatmap || !existsSync(resolve(root, diff_image)) || !existsSync(resolve(root, heatmap)))) {
+      return { case_id: item.case_id, report, status: 'BLOCKED', blocking_reason: 'Visual QA diff or heatmap missing.' };
+    }
+    return { case_id: item.case_id, report, status: result.status, blocking_reason: result.blocking_reason };
+  });
+  const status = cases.length && cases.every(item => item.status === 'PASS') ? 'PASS' : 'BLOCKED';
+  return { required, status, cases, ...(cases.length ? {} : { blocking_reason: 'No required visual QA cases found.' }) };
 }

@@ -20,7 +20,7 @@ import { acquireWorkspaceLock, assertLockAvailable, getWorkspaceLock, lockModeFo
 import { recordWorkspaceEvidence } from './workspace/evidence.js';
 import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset, recordNodeMapping, validateAssetProvenance, importAssetThroughGate } from './assets-resolver.js';
 import { readFileSync as readBytes } from 'node:fs';
-import { visualQaBatch, visualQaGate, visualQaPreflight, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
+import { visualQaBatch, visualQaGate, visualQaPreflight, visualQaRequired, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
 const commands = 'init|intake|controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|visual-qa';
@@ -41,14 +41,16 @@ async function main() {
   const usage = `Usage: kepler-loop <${commands}> [args] [--adapter mock|manual|kepler]`;
   const stateRoot = resolve(values['controller-root'] ?? process.cwd());
   if (command === 'visual-qa') {
-    const sub = first; const taskId = String(values.task ?? second ?? '');
-    if (!taskId) throw new Error('Visual QA task ID is required (use --task TASK_ID).');
+    const sub = first;
+    const taskId = taskIdSchema.parse(values.task ?? second);
+    const qaRound = values.round === undefined ? undefined : Number(values.round);
+    if (qaRound !== undefined && (!Number.isSafeInteger(qaRound) || qaRound < 1)) throw new Error('Round must be a positive integer.');
     if (sub === 'preflight') return print(visualQaPreflight(stateRoot, taskId));
-    if (sub === 'status') return print(visualQaStatus(stateRoot, taskId));
-    if (sub === 'batch') return print(visualQaBatch(stateRoot, taskId, Number(values.round ?? 1)));
+    if (sub === 'status') return print(visualQaStatus(stateRoot, taskId, qaRound));
+    if (sub === 'batch') return print(visualQaBatch(stateRoot, taskId, qaRound));
     if (sub === 'compare') {
       const caseId = String(values.case ?? values.frame ?? ''); if (!caseId) throw new Error('Provide --case CASE_ID.');
-      return print(runVisualQaCompare(stateRoot, taskId, caseId, { reference: values.reference as string | undefined, implementation: values.implementation as string | undefined, round: Number(values.round ?? 1), timeoutMs: Number(values.timeout ?? 300000) }));
+      return print(runVisualQaCompare(stateRoot, taskId, caseId, { reference: values.reference as string | undefined, implementation: values.implementation as string | undefined, round: qaRound, timeoutMs: Number(values.timeout ?? 300000) }));
     }
     throw new Error('Usage: kepler-loop visual-qa preflight|compare|batch|status --task TASK_ID');
   }
@@ -376,7 +378,7 @@ async function main() {
       });
     }
     if (command === 'repair') {
-      contractFor(db, resources, taskId);
+      const contract = contractFor(db, resources, taskId);
       const existing = db.prepare("SELECT id FROM rounds WHERE task_id=? AND number=?").get(taskId, round + 1);
       const previous = resolve(resources, 'reports', `round-${String(round).padStart(3, '0')}`);
       const instruction = `Repair only findings from round ${round}. Read the previous reports under ${previous}. Re-check the affected acceptance criteria. Report whether the findings were resolved.`;
@@ -394,6 +396,7 @@ async function main() {
       const failed = reports.filter(report => verdict.affected_agents.includes(report.agent_id));
       const affected = new Set(failed.map(report => report.role));
       if (failed.some(report => report.role === 'tester' || report.role === 'reviewer')) affected.add('implementer');
+      if (visualQaRequired(contract, resources)) affected.add('tester');
       if (task.status === 'REVIEWING') transitionTask(db, taskId, 'REPAIRING', 'failed reports require repair', 'controller');
       return print(await prepare(round + 1, [...affected], instruction));
     }
@@ -403,18 +406,24 @@ async function main() {
       }
       const blocked = db.prepare("SELECT role FROM agent_runs WHERE round_id=? AND status='BLOCKED' ORDER BY agent_id")
         .all(`${taskId}-round-${task.current_round}`) as Array<{ role: AgentRole }>;
-      if (!blocked.length) throw new Error('No BLOCKED agent runs found for the current round.');
       assertNoAgentLocks(db, taskId);
       contractFor(db, resources, taskId);
+      const visualQa = visualQaGate(stateRoot, taskId, resources, task.current_round);
+      if (!blocked.length && visualQa.status === 'PASS') throw new Error('No BLOCKED agent runs found for the current round.');
       const nextRound = task.current_round + 1;
-      const affected = [...new Set(blocked.map(run => run.role))];
-      const restartHandoff = !stagedRound(task.current_round) && affected.includes('implementer');
+      const affected = new Set(blocked.map(run => run.role));
+      if (visualQa.required) affected.add('tester');
+      if (visualQa.required && !visualQa.cases.length) {
+        affected.add('planner');
+        affected.add('implementer');
+      }
+      const restartHandoff = !stagedRound(task.current_round) && affected.has('implementer');
       if (restartHandoff && !isStagedWorkflow(db, taskId, nextRound)) enableStagedWorkflow(db, taskId, nextRound);
       transitionTask(db, taskId, 'REPAIRING', 'retrying blocked agents after controller recovery', 'controller');
       const instruction = restartHandoff
         ? `Use the approved contract and round ${task.current_round} reports. Record a fresh plan, complete the blocked implementation and verify the resulting candidate.`
         : `Read the round ${task.current_round} reports and complete the previously blocked work for your role.`;
-      const batch = await prepare(nextRound, restartHandoff ? roles : affected, instruction);
+      const batch = await prepare(nextRound, restartHandoff ? roles : [...affected], instruction);
       const cli = controllerCommand(stateRoot);
       return print({
         ...batch,
@@ -436,6 +445,8 @@ async function main() {
         } : undefined;
         if (!calculateVerdict(collectReports(db, taskId, task.current_round, resources, check)).pass) throw new Error('Integration requires a passing batch.');
         contractFor(db, resources, taskId);
+        const visualQa = visualQaGate(stateRoot, taskId, resources, task.current_round);
+        if (visualQa.status !== 'PASS') throw new Error(`Visual QA gate ${visualQa.status}: ${JSON.stringify(visualQa)}`);
         transitionTask(db, taskId, 'INTEGRATING', 'passing batch ready for integration', 'controller');
       } else if (task.status !== 'INTEGRATING') {
         if (['VERIFYING', 'DONE', 'FAILED'].includes(task.status)) return print(task);
