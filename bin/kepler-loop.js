@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 
 const entry = new URL('../dist/index.js', import.meta.url);
 
@@ -9,6 +8,6 @@ if (!existsSync(entry)) {
   process.exitCode = 1;
 } else {
   const hasControllerRoot = process.argv.slice(2).some(arg => arg === '--controller-root' || arg.startsWith('--controller-root='));
-  if (!hasControllerRoot) process.argv.splice(2, 0, '--controller-root', fileURLToPath(new URL('../', import.meta.url)));
+  if (!hasControllerRoot) process.argv.splice(2, 0, '--controller-root', process.cwd());
   await import(entry.href);
 }
