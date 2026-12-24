@@ -2,6 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "protocol_version": {
+      "type": "number",
+      "const": 1
+    },
     "task_id": {
       "type": "string",
       "pattern": "^[a-zA-Z0-9_-]+$"
@@ -168,6 +172,10 @@
           "description": {
             "type": "string",
             "pattern": "\\S"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
           }
         },
         "required": [

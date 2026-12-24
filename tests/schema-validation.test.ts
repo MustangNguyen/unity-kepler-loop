@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { toJSONSchema } from 'zod';
-import { agentReportSchema, evaluateReadiness, implementationPlanSchema, validateAgentReport } from '../src/validation/schemas.js';
+import { agentReportSchema, evaluateReadiness, implementationPlanSchema, leaseReadySchema, leaseGrantedSchema, leaseDoneSchema, validateAgentReport } from '../src/validation/schemas.js';
 
 const base = {
   task_id: 'task-1', title: 'UI task', objective: 'Build UI', priority: 'medium', deadline: null,
@@ -19,6 +19,9 @@ test('published handoff and agent schemas match runtime validation', () => {
   for (const [filename, schema] of [
     ['implementation-plan.json', implementationPlanSchema],
     ['agent-report.json', agentReportSchema],
+    ['lease-ready.json', leaseReadySchema],
+    ['lease-granted.json', leaseGrantedSchema],
+    ['lease-done.json', leaseDoneSchema],
   ] as const) {
     const published = JSON.parse(readFileSync(new URL(`../schemas/${filename}`, import.meta.url), 'utf8'));
     assert.deepEqual(published, toJSONSchema(schema));
@@ -42,4 +45,23 @@ test('self-check requires evidence for PASS and a reason when blocked', t => {
   assert.throws(() => validateAgentReport({ ...report, self_checks: [{ id: 'menu', status: 'BLOCKED' }] }, context), /reason/);
   const blocked = { id: 'menu', status: 'BLOCKED', reason: 'Target scene unavailable' };
   assert.deepEqual(validateAgentReport({ ...report, status: 'BLOCKED', self_checks: [blocked] }, context).self_checks, [blocked]);
+});
+
+test('lease messages are separate from reports and completion requires Unity to be stopped', () => {
+  const slot = { protocol_version: 1, task_id: 'task-1', round: 1, agent_id: 'agent-001',
+    created_at: '2026-01-01T00:00:00Z' };
+  const request_id = '018a6e1e-4a6d-4a1a-b745-9d2286b9d86d';
+  const token = 'd3718fb9-9b9c-4865-9001-f7000c56920a';
+  const workspace = { checkout: '/checkout', branch: 'main' };
+  const ready = { ...slot, ...workspace, type: 'LEASE_READY', session_id: 'native', request_id, needs_unity: false };
+  const granted = { ...slot, ...workspace, type: 'LEASE_GRANTED', request_id, token, mode: 'write' };
+  const done = { ...slot, type: 'LEASE_DONE', session_id: 'native', token, unity_stopped: true,
+    report_path: 'reports/round-001/agent-001.json', report_sha256: 'a'.repeat(64) };
+  assert.ok(leaseReadySchema.safeParse(ready).success);
+  assert.ok(leaseGrantedSchema.safeParse(granted).success);
+  assert.ok(leaseDoneSchema.safeParse(done).success);
+  assert.ok(!leaseReadySchema.safeParse({ ...ready, request_id: 'invalid' }).success);
+  assert.ok(!leaseGrantedSchema.safeParse({ ...granted, mode: 'invalid' }).success);
+  assert.ok(!leaseDoneSchema.safeParse({ ...done, unity_stopped: false }).success);
+  for (const message of [ready, granted, done]) assert.ok(!agentReportSchema.safeParse(message).success);
 });

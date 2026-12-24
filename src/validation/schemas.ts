@@ -184,7 +184,50 @@ const selfCheckSchema = z.discriminatedUnion('status', [
   z.strictObject({ id: nonempty, status: z.enum(['FAIL', 'BLOCKED']), evidence_path: nonempty.optional(), reason: nonempty }),
 ]);
 
+const leaseMessageFields = {
+  protocol_version: z.literal(1),
+  task_id: taskIdSchema,
+  round: positive,
+  agent_id: taskIdSchema,
+  created_at: z.iso.datetime({ offset: true }),
+};
+
+export const leaseReadySchema = z.strictObject({
+  ...leaseMessageFields,
+  type: z.literal('LEASE_READY'),
+  session_id: nonempty,
+  request_id: z.uuid(),
+  checkout: nonempty,
+  branch: nonempty,
+  needs_unity: z.boolean(),
+});
+
+export const leaseGrantedSchema = z.strictObject({
+  ...leaseMessageFields,
+  type: z.literal('LEASE_GRANTED'),
+  request_id: z.uuid(),
+  token: z.uuid(),
+  mode: z.enum(['read', 'write', 'unity']),
+  checkout: nonempty,
+  branch: nonempty,
+});
+
+export const leaseDoneSchema = z.strictObject({
+  ...leaseMessageFields,
+  type: z.literal('LEASE_DONE'),
+  session_id: nonempty,
+  token: z.uuid(),
+  report_path: nonempty,
+  report_sha256: sha256,
+  unity_stopped: z.literal(true),
+});
+
+export const reportEvidenceSchema = z.strictObject({
+  type: z.enum(EVIDENCE_TYPES), path: nonempty, description: nonempty, sha256: sha256.optional(),
+});
+
 export const agentReportSchema = z.strictObject({
+  protocol_version: z.literal(1).optional(),
   task_id: taskIdSchema,
   round: positive,
   agent_id: nonempty,
@@ -203,9 +246,7 @@ export const agentReportSchema = z.strictObject({
   commands: z.array(z.strictObject({
     command: nonempty, exit_code: z.int(), duration_ms: nonnegative, log_path: nonempty,
   })),
-  evidence: z.array(z.strictObject({
-    type: z.enum(EVIDENCE_TYPES), path: nonempty, description: nonempty,
-  })),
+  evidence: z.array(reportEvidenceSchema),
   acceptance_results: z.array(z.strictObject({
     id: nonempty, status: z.enum(['PASS', 'FAIL', 'BLOCKED']), evidence_path: nonempty,
   })).optional(),
