@@ -21,7 +21,12 @@ export function explainDatabaseError(error: unknown, path: string) {
 }
 
 /** Open the controller database and create the durable state schema. */
-export function openDatabase(path = 'state/loop.db'): DatabaseSync {
+export function openDatabase(path = 'state/loop.db', readOnly = false): DatabaseSync {
+  if (readOnly) {
+    const db = new DatabaseSync(path, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 5000;');
+    return db;
+  }
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');

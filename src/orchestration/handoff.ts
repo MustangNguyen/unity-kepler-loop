@@ -14,6 +14,7 @@ type Stage = 'PLAN' | 'IMPLEMENT' | 'QA' | 'COLLECT';
 type Gate = 'PLAN' | 'IMPLEMENT';
 type Status = 'READY' | 'WAITING' | 'REWORK' | 'BLOCKED';
 type Run = ReportRun & { status: string };
+type ReportEntry = Pick<ReturnType<typeof readRunReport>, 'report' | 'evidence'>;
 type Result = { stage: Stage; status: Status; reason?: string; agent_id?: string };
 type Receipt = {
   round: number; stage: Gate; agent_id: string; digest: string; revision: number;
@@ -192,7 +193,7 @@ function snapshot(db: DatabaseSync, c: Context, run: Run, checkFingerprint: bool
   return proof as { fingerprint: string; report_sha256: string; qa_basis?: string };
 }
 
-function validatePlan(c: Context, run: Run, entry: ReturnType<typeof readRunReport>) {
+function validatePlan(c: Context, run: ReportRun, entry: ReportEntry) {
   const path = planPath(run.report_path);
   const file = resourceFile(c.resources, path);
   const plan = implementationPlanSchema.parse(fileJson(c.resources, path));
@@ -225,7 +226,7 @@ function validatePlan(c: Context, run: Run, entry: ReturnType<typeof readRunRepo
   return { plan_path: path, plan_sha256: digestFile(file.physical) };
 }
 
-function validateChecks(db: DatabaseSync, c: Context, run: Run, entry: ReturnType<typeof readRunReport>, accepted: Receipt) {
+function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: ReportEntry, accepted: Receipt, requirePass = true) {
   const plan = implementationPlanSchema.parse(fileJson(c.resources, accepted.plan_path));
   if (entry.report.plan_sha256 !== accepted.plan_sha256) throw new Error('Implementer report does not match the accepted plan digest.');
   if (entry.report.changed_files.some(path => !inScope(path, c.contract.repository.target_paths))) throw new Error('Implementer reported changes outside approved scope.');
@@ -236,12 +237,13 @@ function validateChecks(db: DatabaseSync, c: Context, run: Run, entry: ReturnTyp
   }
   for (const check of expected) {
     const result = checks.find(item => item.id === check.id);
-    if (result?.status !== 'PASS' || !result.evidence_path) throw new Error(`Missing passing self-check ${check.id} in ${run.report_path}.`);
+    if (requirePass && result?.status !== 'PASS') throw new Error(`Missing passing self-check ${check.id} in ${run.report_path}.`);
+    if (!result?.evidence_path) continue;
     const artifact = resourceFile(c.resources, result.evidence_path);
     if (!entry.report.evidence.some(item => item.type === check.evidence_type && resourceFile(c.resources, item.path).path === artifact.path)) {
       throw new Error(`Self-check ${check.id} needs registered ${check.evidence_type} evidence.`);
     }
-    if (check.method.kind === 'command') {
+    if (result.status === 'PASS' && check.method.kind === 'command') {
       const name = check.method.name;
       const approved = c.contract.validation_commands.find(item => item.name === name)!;
       if (!entry.report.commands.some(item => item.command === approved.command && item.exit_code === 0 &&
@@ -250,6 +252,17 @@ function validateChecks(db: DatabaseSync, c: Context, run: Run, entry: ReturnTyp
       }
     }
   }
+}
+
+export function validateStagedReport(db: DatabaseSync, c: Context, run: ReportRun, entry: ReportEntry) {
+  if (run.role === 'planner' && entry.report.status === 'PASS') validatePlan(c, run, entry);
+  if (run.role !== 'implementer') return;
+  const plan = roundView(db, c).plan;
+  if (!validPlan(db, c, plan) || entry.report.plan_sha256 !== plan.plan_sha256) {
+    throw new Error('Implementer report does not match the accepted plan digest.');
+  }
+  if (!entry.report.self_checks) throw new Error('Implementer report requires self_checks.');
+  validateChecks(db, c, run, entry, plan, entry.report.status === 'PASS');
 }
 
 export function checkHandoff(db: DatabaseSync, c: Context): Result {
