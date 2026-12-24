@@ -78,7 +78,7 @@ export function agentPrompt(input: StartActionInput): string {
     : []),
   'Never create, change or remove a worktree or branch, edit controller state or other agents’ reports, or claim PASS without evidence.',
   ...visualQaInstructions(role, command, taskId, round, resources),
-  ...(role === 'implementer' || role === 'integrator' ? ['Figma asset gate: before any asset download/import, run kepler-loop asset-resolve for the node. Reuse MATCH only. NOT_FOUND may import once, then index and record provenance. AMBIGUOUS or ERROR is BLOCKED. Never call an importer directly to bypass this gate.'] : []),
+  ...(role === 'implementer' || role === 'integrator' ? ['Read each required implementation source in intake/figma-resource-manifest.json and its intake/asset-source-provenance.json evidence. Verify the local file and hash. For DOWNLOADABLE without a local file, run source-preflight for the task to fetch and record provenance first. Run asset-resolve --file with the absolute source path, --node, --file-key and --revision after verifying the file. Reuse MATCH. For NOT_FOUND use asset-import once, refresh the index and record the Unity path and GUID. Report BLOCKED for missing, ambiguous or invalid sources or resolution errors. Never import a full-screen reference, invent a substitute or call an importer before resolution.'] : []),
   ...(role === 'ba' ? [
     'BA gate: own clarification-log.json and requirement-contract.json. Close scope from the ticket, images and links. Preserve current behavior and data sources for existing popup merges unless the ticket says otherwise.',
     'Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to clarification-log.json, wait for user answers, record each answer with source: "user", then update the log before returning READY. Never return NEEDS_CLARIFICATION with questions: [].',
@@ -103,7 +103,7 @@ export function agentPrompt(input: StartActionInput): string {
   ] : [managed
     ? 'When work ends, including failure, write the report and evidence, stop editing, release Unity if used, and end the turn with a LEASE_DONE message containing the grant token. Wait for a fresh grant before rework.'
     : `When work ends (including failure), stop editing or close/release Unity, then run ${command} agent-unlock ${taskId} --token <returned-token> from the same directory.`]),
-  `Instructions: ${input.prompt}`,
+  `Instructions: ${input.manifestStage ? input.prompt.replaceAll('\\', '/') : input.prompt}`,
  ].join('\n');
 }
 

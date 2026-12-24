@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { getTask, transitionTask } from '../state/state-machine.js';
 import { appendEvent } from '../state/events.js';
 import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
-import { figmaResourceManifestSchema, taskContractSchema, type TaskContract } from '../validation/schemas.js';
+import { referenceFrames, figmaResourceManifestSchema, taskContractSchema, type TaskContract } from '../validation/schemas.js';
 import { calculateVerdict, collectReports, writeEvidenceManifest } from './verdict.js';
 import { projectIdFor, validateAssetProvenance } from '../assets-resolver.js';
 import { visualQaGate } from '../visual-qa.js';
@@ -73,7 +73,7 @@ export function contractFor(db: DatabaseSync, resources: string, taskId: string)
     const manifest = figmaResourceManifestSchema.parse(JSON.parse(readFileSync(manifestPath, 'utf8')));
     if (manifest.status !== 'RESOLVED') throw new Error(`${manifest.status === 'AMBIGUOUS' ? 'AMBIGUOUS' : 'RESOURCE_BLOCKED'}: Figma resources are unresolved.`);
     const file = manifest.figma_files[0];
-    if (!file || contract.figma.url !== file.url || contract.figma.file_key !== file.file_key || contract.figma.revision !== file.revision || contract.figma.frames.some(frame => !manifest.frames.some(item => item.node_id === frame.node_id))) {
+    if (!file || contract.figma.url !== file.url || contract.figma.file_key !== file.file_key || contract.figma.revision !== file.revision || contract.figma.frames.some(frame => !referenceFrames(manifest).some(item => item.node_id === frame.node_id))) {
       throw new Error('Figma execution contract does not match the resolved resource manifest.');
     }
   }

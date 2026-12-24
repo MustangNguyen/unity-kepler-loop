@@ -35,9 +35,18 @@ const designHintsSchema = z.strictObject({
   reference_images: z.array(nonempty),
 });
 
+export const expectedUsageSchema = z.strictObject({
+  state: nonempty, field_path: nonempty, prefab: nonempty.optional(), scene: nonempty.optional(),
+  game_object_path: nonempty.optional(), component: nonempty.optional(),
+});
+const implementationAsset = z.strictObject({
+  asset_id: nonempty, figma_node_id: nonempty, expected_usage: z.array(expectedUsageSchema).min(1),
+  required: z.boolean().optional(),
+});
 export const designReferenceSchema = z.strictObject({
   required: z.boolean(),
   figma_hints: designHintsSchema,
+  assets: z.array(implementationAsset).optional(),
 });
 
 const visualQaCaseSchema = z.strictObject({
@@ -82,7 +91,7 @@ const manifestFileSchema = z.strictObject({
   file_key: nonempty,
   url: z.url({ protocol: /^https?$/ }),
   revision: nonempty,
-  access_verified: z.boolean(),
+  access_verified: z.boolean().optional(),
 });
 
 const manifestFrameSchema = z.strictObject({
@@ -108,19 +117,46 @@ const manifestResourceSchema = z.strictObject({
   replacement: z.strictObject({ kind: nonempty, path: nonempty }).nullable().optional(),
 });
 
-export const figmaResourceManifestSchema = z.strictObject({
-  schema_version: z.literal(1),
+const manifestBase = z.strictObject({
   task_id: taskIdSchema,
   status: z.enum(['NOT_REQUIRED', 'PENDING', 'RESOLVED', 'AMBIGUOUS', 'BLOCKED']),
-  mcp_server: nonempty.nullable(),
+  mcp_server: nonempty.nullable().optional(),
   figma_files: z.array(manifestFileSchema),
-  frames: z.array(manifestFrameSchema),
-  nodes: z.array(manifestNodeSchema),
+  frames: z.array(manifestFrameSchema).default([]),
+  nodes: z.array(manifestNodeSchema).default([]),
   resources: z.array(manifestResourceSchema).default([]),
-  candidates: z.array(z.record(z.string(), z.unknown())),
+  candidates: z.array(z.record(z.string(), z.unknown())).default([]),
   input_hash: nonempty.optional(),
   contract_sha256: sha256.optional(),
 });
+
+export const sourceAssetSchema = implementationAsset.extend({
+  purpose: z.literal('implementation'),
+  file_key: nonempty.optional(),
+  source: z.strictObject({
+    kind: nonempty, path: nonempty.optional(), resource_id: nonempty.optional(),
+    url: z.url({ protocol: /^https$/ }).optional(),
+    sha256: sha256.nullable().optional(),
+    status: z.enum(['LOCAL','DOWNLOADABLE','MISSING','AMBIGUOUS','ERROR']),
+  }),
+});
+export const figmaResourceManifestSchema = z.discriminatedUnion('schema_version', [
+  manifestBase.extend({ schema_version: z.literal(1) }),
+  manifestBase.extend({
+    schema_version: z.literal(2),
+    references: z.array(z.strictObject({
+      kind: z.enum(['frame','node','image']), purpose: z.literal('visual_qa'),
+      node_id: nonempty, name: nonempty.optional(), file_key: nonempty.optional(),
+      path: nonempty.optional(), sha256: sha256.optional(), resource_id: nonempty.optional(),
+    })),
+    assets: z.array(sourceAssetSchema),
+  }),
+]);
+
+export function referenceFrames(manifest: FigmaResourceManifest) {
+  if (manifest.schema_version === 1) return manifest.frames;
+  return manifest.references.filter(ref => ref.kind === 'frame');
+}
 
 const assetPlanEntrySchema = z.strictObject({
   asset_id: nonempty,
@@ -343,7 +379,7 @@ export function mergeExecutionContract(requirement: RequirementContract, manifes
       file_key: firstFile?.file_key ?? null,
       revision: firstFile?.revision ?? null,
       resource_manifest: 'resources/intake/figma-resource-manifest.json',
-      frames: manifest.frames.map(frame => ({ name: frame.name, node_id: frame.node_id, viewport: null })),
+      frames: referenceFrames(manifest).map(frame => ({ name: frame.name ?? frame.node_id, node_id: frame.node_id, viewport: null })),
     },
     design_reference: requirement.design_reference,
     resource_manifest: 'resources/intake/figma-resource-manifest.json',

@@ -1,3 +1,4 @@
+import { prepareSources, verifySourceBindings } from '../resources/asset-source.js';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { posix, resolve } from 'node:path';
@@ -94,12 +95,27 @@ function stageView(db: DatabaseSync, c: Context) {
   if (!validPlan(db, c, plan)) {
     return { ...view, stage: 'PLAN' as const, permitted: planner && mutable ? [planner] : [] };
   }
-  if (!validWriter(db, c, plan, implementation)) return { ...view, stage: 'IMPLEMENT' as const, permitted: writer ? [writer] : [] };
+  if (!validWriter(db, c, plan, implementation)) {
+    const pending = { ...view, stage: 'IMPLEMENT' as const, permitted: writer ? [writer] : [] };
+    if (!writer || writer.session_id) return pending;
+    let reason: string | undefined;
+    try {
+      reason = prepareSources({ ...c, plan: implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)) });
+    } catch (error) {
+      reason = (error as Error).message;
+    }
+    if (reason) {
+      saveResult(db, c, { stage: 'IMPLEMENT', status: 'BLOCKED', reason });
+      return { ...pending, permitted: [], reason };
+    }
+    return pending;
+  }
   return { ...view, stage: qa.length ? 'QA' as const : 'COLLECT' as const, permitted: qa };
 }
 
-export function handoffLaunch(db: DatabaseSync, c: Context) {
+export function handoffLaunch(db: DatabaseSync, c: Context): { stage: Stage; launchable: string[]; status?: Status; reason?: string } {
   const view = stageView(db, c);
+  if ('reason' in view) return { stage: view.stage, launchable: [], status: 'BLOCKED' as const, reason: view.reason };
   return { stage: view.stage, launchable: view.permitted.map(run => run.agent_id) };
 }
 
@@ -168,6 +184,7 @@ export function handoffInstruction(db: DatabaseSync, c: Context, run: { role: st
     const checks = plan ? requiredChecks(db, c, implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path))) : [];
     return [
     links,
+    `Read ${resolve(c.resources, 'intake/figma-resource-manifest.json')}. For required assets run source-audit ${c.taskId} --round ${c.round} after binding, then register the returned evidence paths as report evidence. Use the task controller root and checkout for asset commands.`,
     'Open the design references linked from the accepted plan before editing. Implement only the approved scope. Obtain a Unity lock before using the Unity Editor or Unity MCP.',
     `Run these required self_checks on the actual application flow: ${checks.map(check => check.id).join(', ')}. Fix in-scope failures in this session and rerun the affected checks.`,
     'Use the approved references and viewport for visual checks. Save your self-check captures and logs separately from official Visual QA output.',
@@ -206,7 +223,7 @@ function validatePlan(c: Context, run: ReportRun, entry: ReportEntry) {
       const ids = new Set(manifest.assets.map(a => a.asset_id));
       for (const item of plan.asset_plan) {
         if (!ids.has(item.asset_id)) throw new Error(`Plan references asset outside manifest: ${item.asset_id}`);
-        if (item.usage_policy === 'IMPLEMENTATION_REQUIRED' && (!item.runtime_target || !item.project_path)) throw new Error(`Required asset needs runtime target and project path: ${item.asset_id}`);
+        if (item.usage_policy === 'IMPLEMENTATION_REQUIRED' && !item.runtime_target) throw new Error(`Required asset needs runtime target: ${item.asset_id}`);
       }
     }
   }
@@ -242,19 +259,28 @@ function validatePlan(c: Context, run: ReportRun, entry: ReportEntry) {
 function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: ReportEntry, accepted: Receipt, requirePass = true) {
   const plan = implementationPlanSchema.parse(fileJson(c.resources, accepted.plan_path));
   if (entry.report.plan_sha256 !== accepted.plan_sha256) throw new Error('Implementer report does not match the accepted plan digest.');
+  const sourceEvidence = requirePass ? verifySourceBindings({ ...c, plan }, c.round, entry.evidence) : [];
   const usagePath = resolve(c.resources, 'intake/asset-usage-manifest.json');
   if (existsSync(usagePath)) {
     const manifest = assetUsageManifestSchema.parse(fileJson(c.resources, usagePath));
-    const usageAssets = manifest.assets.map(a => ({ asset_id:a.asset_id, usage_policy:a.usage_policy, required:a.required, project_asset:a.resolution.project_asset, project_path:a.resolution.project_asset?.path, expected_usage:a.expected_usage, replacement:a.replacement }));
+    const provenance = resolve(c.resources, 'intake/asset-source-provenance.json');
+    const verified = sourceEvidence.length ? fileJson(c.resources, provenance).assets : [];
+    const usageAssets = manifest.assets.map(asset => {
+      const row = verified.find((item: { asset_id: string }) => item.asset_id === asset.asset_id);
+      const projectAsset = asset.resolution.project_asset ?? row?.imported;
+      return { asset_id: asset.asset_id, usage_policy: asset.usage_policy, required: asset.required,
+        project_asset: projectAsset, project_path: projectAsset?.path, expected_usage: asset.expected_usage, replacement: asset.replacement };
+    });
     const graph = validateUsageGraph(c.contract.repository.path, usageAssets);
     if (!graph.valid) throw new Error(`Asset usage graph failed: ${graph.failures.join('; ')}`);
     const bindingPath = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, 'asset-bindings.json');
     mkdirSync(resolve(bindingPath, '..'), { recursive: true });
-    const generated = createBindingReport(c.taskId, usagePath, c.contract.repository.path, usageAssets);
-    writeFileSync(bindingPath, JSON.stringify(generated, null, 2));
-    const registered = entry.report.evidence.some(item => resourceFile(c.resources, item.path).path === bindingPath);
+    if (!verified.length) {
+      const generated = createBindingReport(c.taskId, usagePath, c.contract.repository.path, usageAssets);
+      writeFileSync(bindingPath, JSON.stringify(generated, null, 2));
+    }
+    const registered = entry.report.evidence.some(item => resourceFile(c.resources, item.path).path === resourceFile(c.resources, bindingPath).path);
     if (!registered) throw new Error('Implementer report must register generated asset-bindings.json evidence.');
-    if (generated.failures.length) throw new Error(`Generated asset binding report failed: ${generated.failures.join('; ')}`);
     for (const asset of manifest.assets.filter(a => a.usage_policy === 'IMPLEMENTATION_REQUIRED')) {
       const binding = entry.report.asset_bindings?.filter(item => item.asset_id === asset.asset_id && item.status === 'USED') ?? [];
       if (binding.length !== 1 || !binding[0].evidence_path) throw new Error(`Missing approved asset binding: ${asset.asset_id}`);
@@ -283,6 +309,12 @@ function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: Rep
       }
     }
   }
+}
+
+export function auditBindings(db: DatabaseSync, c: Context) {
+  const { plan, writer } = roundView(db, c);
+  if (!writer?.session_id || !validPlan(db, c, plan)) throw new Error('Source audit requires an active Implementer and approved plan.');
+  return verifySourceBindings({ ...c, plan: implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)) }, c.round);
 }
 
 export function validateStagedReport(db: DatabaseSync, c: Context, run: ReportRun, entry: ReportEntry) {
@@ -315,7 +347,8 @@ export function checkHandoff(db: DatabaseSync, c: Context): Result {
         db.exec('COMMIT');
         return ready;
       }
-      if (!run) result = stop('BLOCKED', stage === 'PLAN' && view.plan?.status === 'READY'
+      if ('reason' in view) result = stop('BLOCKED', view.reason);
+      else if (!run) result = stop('BLOCKED', stage === 'PLAN' && view.plan?.status === 'READY'
         ? 'The accepted plan or its report/evidence changed. Restore the accepted artifacts before continuing.'
         : `No ${stage} slot in this round and the inherited plan or checkout proof is unavailable or changed.`);
       else if (!run.session_id || !existsSync(run.report_path) ||

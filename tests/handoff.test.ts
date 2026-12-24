@@ -187,6 +187,38 @@ function setup(t: TestContext, extraCheck = false, staged = true, protocol = fal
   return { checkout, resources, file, exec, reject, rework, releaseArgs, receipt, lock, unlock, report, handoff, actions, submitPlan, submitSelfCheck, submitVisualQa };
 }
 
+test('a required asset blocks the writer until an approved source is available', t => {
+  const f = setup(t);
+  f.exec('dispatch', taskId);
+  f.receipt({ [planner]: 'session-plan' });
+  const lock = f.lock(planner);
+  f.submitPlan();
+  const plan = JSON.parse(readFileSync(join(f.resources, planFile), 'utf8'));
+  plan.asset_plan = [{ asset_id: 'icon', required: true, usage_policy: 'IMPLEMENTATION_REQUIRED' }];
+  f.file(planFile, plan);
+  f.unlock(lock.token);
+  const blocked = f.handoff();
+  assert.equal(blocked.stage, 'IMPLEMENT');
+  assert.equal(blocked.status, 'BLOCKED');
+  assert.match(blocked.reason, /icon: implementation asset source is missing/);
+  assert.equal(f.exec('status', taskId).handoff.status, 'BLOCKED');
+  f.reject('agent-lock', taskId, '--agent', implementer);
+  const manifest = JSON.parse(readFileSync(join(f.resources, 'intake/figma-resource-manifest.json'), 'utf8'));
+  const source = '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
+  const path = 'intake/icon.svg';
+  writeFileSync(join(f.resources, path), source);
+  mkdirSync(join(f.checkout, 'Assets'));
+  f.file('intake/figma-resource-manifest.json', {
+    ...manifest, schema_version: 2, references: [{ kind: 'frame', purpose: 'visual_qa', node_id: '1:2' }],
+    assets: [{ asset_id: 'icon', figma_node_id: '2:3', purpose: 'implementation',
+      source: { kind: 'svg', status: 'LOCAL', path, sha256: createHash('sha256').update(source).digest('hex') },
+      expected_usage: [{ state: 'OPEN', field_path: 'Screen/Image.m_Sprite', prefab: 'Assets/Screen.prefab' }] }],
+  });
+  const ready = f.handoff();
+  assert.deepEqual(ready.launchable, [implementer]);
+  assert.match(f.actions(ready.manifest)[implementer].prompt, /asset-resolve --file/);
+});
+
 test('required Visual QA blocks when no cases are configured', t => {
   const f = setup(t);
   const path = 'intake/task-contract.json';

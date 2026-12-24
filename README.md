@@ -72,7 +72,19 @@ For `CONTROLLER_STORAGE_READONLY`, run `kepler-loop storage-check TASK_ID --cont
 
 ## Figma asset resolver
 
-Build the per-repository Unity asset index before UI work:
+For UI tasks, declare required exports in `design_reference.assets` with `asset_id`, `figma_node_id` and `expected_usage` entries containing `state`, `field_path` and a prefab or scene. Manifest v2 keeps QA frames in `references` and approved implementation exports in `assets`. Local paths are relative to the task resources directory and require SHA-256.
+
+The Controller validates sources, downloads approved HTTPS exports, refreshes the Unity index and resolves each file before launching the Implementer. For a resource ID without a URL, supply the approved catalog with the matching file key, revision, node and resource ID. Repeat the handoff check after correcting a blocked source.
+
+```sh
+kepler-loop source-preflight TASK_ID --controller-root CONTROLLER_ROOT --catalog ./figma-catalog.json
+kepler-loop handoff-check TASK_ID --controller-root CONTROLLER_ROOT --round 1
+kepler-loop source-audit TASK_ID --controller-root CONTROLLER_ROOT --round 1
+```
+
+Run `source-audit` after binding. It checks the serialized Unity fields and actual GUIDs from `.meta` files. Register its returned evidence paths in the Implementer report. The source records live in `intake/asset-source-preflight.json` and `intake/asset-source-provenance.json`. The index snapshot and resolution logs are under `evidence/round-001/asset-sources/`.
+
+To build or inspect the Unity index separately:
 
 ```bash
 kepler-loop asset-index build --project PROJECT_PATH --controller-root CONTROLLER_ROOT
@@ -88,7 +100,7 @@ kepler-loop asset-resolve --task TASK_ID --project PROJECT_PATH \
 kepler-loop asset-audit --project PROJECT_PATH --controller-root CONTROLLER_ROOT
 ```
 
-Figma catalogs may also attach reusable resources to a file. Each resource records `id`, `kind`, local `path`, SHA-256, and optional frame or node IDs. The resolver copies these records into `intake/figma-resource-manifest.json`, so later sessions can read the same approved files instead of capturing them again.
+Catalog exports use `id`, `kind`, `node_id` and either a local `path` with SHA-256 or an approved HTTPS `url`. Mark screenshots with `frame_name` or `usage_policy: REFERENCE_ONLY` for Visual QA.
 
 The index uses byte SHA-256, normalized RGBA/SVG fingerprints, deterministic pixel comparison at `0.9995`, candidate keys, incremental mtime/size caching, and atomic registry writes under `state/projects/<repo-id>/`.
 

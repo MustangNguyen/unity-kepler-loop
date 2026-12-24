@@ -3,15 +3,17 @@ import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { evaluateReadiness, figmaResourceManifestSchema, assetUsageManifestSchema, taskContractSchema, taskIdSchema, leaseReadySchema, leaseGrantedSchema, leaseDoneSchema } from './validation/schemas.js';
+import { fetchSources, sourcePreflight } from './resources/asset-source.js';
 import { resolveFigmaResources } from './resources/figma-resolver.js';
 import { createTask, getTask, transitionTask } from './state/state-machine.js';
+import { appendEvent } from './state/events.js';
 import { checkDatabaseWrite, explainDatabaseError, openDatabase } from './state/database.js';
 import { dispatch, recordKeplerSessions } from './orchestration/scheduler.js';
 import { addReportEvidence, checkReport, finalizeReport, initReport, reportProtocolEnabled, ReportRework, requireFinalizedReport } from './orchestration/report-protocol.js';
 import { type ReportRun, collectReports, calculateVerdict, writeEvidenceManifest } from './orchestration/verdict.js';
 import { approveContract, assertNoAgentLocks, contractFor, reviewBatch, verifyIntegration } from './orchestration/finalize.js';
 import { recover } from './orchestration/recovery.js';
-import { assertHandoffCollect, assertHandoffSlot, checkHandoff, enableStagedWorkflow, handoffLaunch, handoffStatus, isStagedWorkflow, qaBasis } from './orchestration/handoff.js';
+import { auditBindings, assertHandoffCollect, assertHandoffSlot, checkHandoff, enableStagedWorkflow, handoffLaunch, handoffStatus, isStagedWorkflow, qaBasis } from './orchestration/handoff.js';
 import { makeAdapter } from './adapters/kepler.js';
 import { controllerCommand, controllerLeaseInstructions, installReportProtocol, writeControllerBootstrap } from './orchestration/controller-session.js';
 import type { AgentRole } from './domain/types.js';
@@ -27,7 +29,7 @@ import { buildBindingEvidence, captureRuntimeBindings, compareBindingGraphs, cre
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
 const reportCommands = ['report-init', 'evidence-add', 'report-check', 'report-finalize'];
-const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa';
+const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|source-preflight|source-audit|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -156,9 +158,9 @@ async function main() {
     const resourcesDir = resolve(stateRoot, 'resources', 'tasks', taskId);
     const requirementPath = resolve(resourcesDir, 'intake/requirement-contract.json');
     if (!existsSync(requirementPath)) throw new Error(`Requirement contract not found: ${requirementPath}`);
-    const requirement = JSON.parse(readFileSync(requirementPath, 'utf8')) as { design_reference: { required: boolean; figma_hints: any } };
+    const requirement = JSON.parse(readFileSync(requirementPath, 'utf8')) as { design_reference: { required: boolean; assets?: any; figma_hints: any } };
     const catalog = values.catalog ? JSON.parse(readFileSync(resolve(String(values.catalog)), 'utf8')) : undefined;
-    const result = resolveFigmaResources({ task_id: taskId, project_id: String(values.project ?? ''), mcp: { server: values['mcp-server'] as string | undefined, required: requirement.design_reference.required, access_scope: values['access-scope'] as string | undefined }, hints: requirement.design_reference.figma_hints }, catalog);
+    const result = resolveFigmaResources({ task_id: taskId, project_id: String(values.project ?? ''), mcp: { server: values['mcp-server'] as string | undefined, required: requirement.design_reference.required, access_scope: values['access-scope'] as string | undefined }, assets: requirement.design_reference.assets, hints: requirement.design_reference.figma_hints }, catalog);
     mkdirSync(resolve(resourcesDir, 'intake'), { recursive: true });
     writeFileSync(resolve(resourcesDir, 'intake/figma-resource-manifest.json'), JSON.stringify(result, null, 2));
     console.log(JSON.stringify(result)); if (result.status === 'BLOCKED' || result.status === 'AMBIGUOUS') process.exitCode = 2; return;
@@ -201,7 +203,7 @@ async function main() {
         const saved = handoffStatus(db, task.id, task.current_round);
         try {
           const current = handoffLaunch(db, { taskId: task.id, round: task.current_round, resources: taskResources, contract: contractFor(db, taskResources, task.id) });
-          return { ...task, handoff: { ...current, ...(saved?.stage === current.stage ? saved : {}) } };
+          return { ...task, handoff: { ...(saved?.stage === current.stage ? saved : {}), ...current } };
         } catch (error) {
           return { ...task, handoff: { ...saved, status: 'BLOCKED', reason: String(error) } };
         }
@@ -472,6 +474,14 @@ async function main() {
           ? { lease_instructions: controllerLeaseInstructions(controllerCommand(stateRoot), taskId, protocol) } : {}),
       };
     };
+    if (command === 'source-audit') {
+      return print({ status: 'READY', evidence: auditBindings(db, handoffContext(round)) });
+    }
+    if (command === 'source-preflight') {
+      const result = await fetchSources(handoffContext(round), values.catalog ? JSON.parse(readFileSync(values.catalog, 'utf8')) : undefined);
+      if (result.status === 'BLOCKED') process.exitCode = 2;
+      return print(result);
+    }
     if (command === 'handoff-check') {
       if (!stagedRound(round)) throw new Error('Handoff checks apply to staged execution rounds only.');
       if (protocol && !db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? LIMIT 1').get(taskId)) {
@@ -483,7 +493,16 @@ async function main() {
           requireFinalizedReport(db, slotFor(round, agent));
         }
       }
-      const result = checkHandoff(db, handoffContext(round));
+      let result = checkHandoff(db, handoffContext(round));
+      if (result.stage === 'IMPLEMENT' && result.reason?.startsWith('Run source-preflight')) {
+        const fetched = await fetchSources(handoffContext(round));
+        if (fetched.status === 'BLOCKED') {
+          const blocked = { ...result, reason: fetched.blocking_reasons.join(' ') };
+          appendEvent(db, taskId, 'HANDOFF_STATUS', { round, ...blocked });
+          return print(blocked);
+        }
+        result = checkHandoff(db, handoffContext(round));
+      }
       if (result.status === 'READY' && result.stage !== 'COLLECT') {
         const batch = await prepare(round, []);
         return print({ ...batch, ...result });
@@ -491,7 +510,11 @@ async function main() {
       return print(result);
     }
     if (command === 'dispatch') {
-      contractFor(db, resources, taskId);
+      const context = handoffContext(round);
+      if (!stagedRound(round)) {
+        const { report } = sourcePreflight(context);
+        if (report.status === 'BLOCKED' || report.assets.length) enableStagedWorkflow(db, taskId, round);
+      }
       return print(await prepare(round, roles));
     }
     if (command === 'record-sessions') {

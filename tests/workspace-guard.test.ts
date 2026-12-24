@@ -14,11 +14,14 @@ function git(root: string, ...args: string[]) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8' });
 }
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, beforeCleanup?: () => void) {
   const root = mkdtempSync(join(tmpdir(), 'workspace-guard-'));
   git(root, 'init', '-q', '-b', 'main');
   git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'Initial');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    beforeCleanup?.();
+    rmSync(root, { recursive: true, force: true });
+  });
   return root;
 }
 
@@ -52,12 +55,11 @@ test('external branch drift blocks a running task and does not restore checkout'
 });
 
 test('paths must match and locks serialize writes and Unity across task IDs and connections', t => {
-  const root = fixture(t);
+  const root = fixture(t, () => { db.close(); second.close(); });
   const other = fixture(t);
   const path = join(root, 'locks.db');
   const db = openDatabase(path);
   const second = openDatabase(path);
-  t.after(() => { db.close(); second.close(); });
   for (const [id, checkout] of [['one', root], ['two', root], ['other', other], ['wrong', root]]) {
     createTask(db, { id, title: id });
     storeWorkspace(db, id, discoverWorkspace(checkout, 'user'));

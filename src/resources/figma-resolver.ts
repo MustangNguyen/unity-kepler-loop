@@ -6,7 +6,8 @@ export interface FigmaFileRecord {
   frames: FigmaFrameRecord[]; resources?: FigmaResourceRecord[];
 }
 export interface FigmaResourceRecord {
-  id: string; kind: 'image' | 'json' | 'svg' | 'file'; path: string; sha256: string;
+  id: string; kind: 'image' | 'json' | 'svg' | 'file'; path?: string; sha256?: string; url?: string;
+  usage_policy?: 'IMPLEMENTATION_REQUIRED' | 'REFERENCE_ONLY';
   frame_name?: string; node_id?: string;
 }
 export interface FigmaFrameRecord {
@@ -18,6 +19,7 @@ export interface FigmaNodeRecord {
 export interface FigmaCatalog { files: FigmaFileRecord[] }
 export interface FigmaResolverInput {
   task_id: string; project_id: string; mcp: { server?: string; required: boolean; access_scope?: string };
+  assets?: RequirementContract['design_reference']['assets'];
   hints: RequirementContract['design_reference']['figma_hints'];
 }
 
@@ -30,7 +32,7 @@ export function resolutionSessionKey(input: FigmaResolverInput): string {
 
 /** Resolve only exact deterministic matches from an approved catalog. */
 export function resolveFigmaResources(input: FigmaResolverInput, catalog?: FigmaCatalog): FigmaResourceManifest {
-  const base = { schema_version: 1 as const, task_id: input.task_id, mcp_server: input.mcp.server ?? null,
+  const base = { schema_version: 2 as const, references: [], assets: [], task_id: input.task_id, mcp_server: input.mcp.server ?? null,
     figma_files: [], frames: [], nodes: [], resources: [], candidates: [], input_hash: hash(input) };
   if (!input.mcp.required) return { ...base, status: 'NOT_REQUIRED' };
   if (!input.mcp.server || !input.mcp.access_scope || !catalog) return { ...base, status: 'BLOCKED', candidates: [{ reason: 'MCP_ACCESS_UNAVAILABLE' }] };
@@ -60,7 +62,30 @@ export function resolveFigmaResources(input: FigmaResolverInput, catalog?: Figma
     figma_files: [{ file_key: file.file_key, url: file.url, revision: file.revision, access_verified: true }],
     frames: frames.map(frame => ({ name: frame.name, node_id: frame.node_id, file_key: file.file_key, match_method: 'frame_name_and_hierarchy', confidence: 1 })),
     nodes: nodes.map(node => ({ name: node.name, node_id: node.node_id, file_key: file.file_key, type: node.type, parent_frame: node.parent_frame })),
-    resources: (file.resources ?? []).map(resource => ({ ...resource, file_key: file.file_key, revision: file.revision })),
+    references: [
+      ...frames.map(frame => ({ kind: 'frame' as const, purpose: 'visual_qa' as const, name: frame.name, node_id: frame.node_id, file_key: file.file_key })),
+      ...nodes.map(node => ({ kind: 'node' as const, purpose: 'visual_qa' as const, name: node.name, node_id: node.node_id, file_key: file.file_key })),
+    ],
+    resources: (file.resources ?? []).flatMap(resource => {
+      const { url, path, sha256, ...rest } = resource;
+      if (!path || !sha256 || resource.usage_policy === 'IMPLEMENTATION_REQUIRED') return [];
+      return [{ ...rest, path, sha256, file_key: file.file_key, revision: file.revision }];
+    }),
+    assets: (input.assets ?? []).map(asset => {
+      const candidates = (file.resources ?? []).filter(resource =>
+        resource.node_id === asset.figma_node_id && !resource.frame_name &&
+        !file.frames.some(frame => frame.node_id === resource.node_id) &&
+        resource.usage_policy !== 'REFERENCE_ONLY' && ['image','svg','file'].includes(resource.kind));
+      const resource = candidates[0];
+      const source = candidates.length !== 1
+        ? { kind: 'file', status: candidates.length ? 'AMBIGUOUS' as const : 'MISSING' as const }
+        : {
+          kind: resource.kind, resource_id: resource.id, path: resource.path, url: resource.url,
+          sha256: resource.sha256 ?? null,
+          status: resource.url ? 'DOWNLOADABLE' as const : resource.path ? 'LOCAL' as const : 'MISSING' as const,
+        };
+      return { ...asset, purpose: 'implementation' as const, file_key: file.file_key, source };
+    }),
   };
 }
 
