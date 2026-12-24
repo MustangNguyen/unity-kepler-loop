@@ -106,3 +106,20 @@ kepler-loop visual-qa status --task TASK_ID --round 1
 The Tester owns the Visual QA commands for tasks that require them. The Planner records cases and capture steps, and the Implementer hands off reproduction steps. The Tester captures the current candidate and runs `compare --implementation SCREENSHOT` for each required case. The Reviewer reads the current round's reports, screenshots and diffs. The Integrator reads the accepted reports. Paths passed to `--implementation` can be absolute or relative to the task resources.
 
 Successful comparisons write `report.json`, `report.md`, the annotated diff and the heatmap under `resources/tasks/TASK_ID/evidence/round-N/visual-qa/CASE_ID/`. Collection and integration require passing evidence for every required case in the reviewed round.
+
+### Report and evidence protocol pilot
+
+Enable the protocol when creating a new task with `kepler-loop controller --ticket ./ticket.md --ui --report-protocol`. Existing tasks keep their original contract. The pilot uses the manual adapter and a separate set of lease message schemas.
+
+After acquiring the workspace lock, run the report commands from the task checkout with the same `--controller-root` as the Controller.
+
+```sh
+kepler-loop report-init TASK_ID --round N --agent AGENT_ID --role ROLE
+kepler-loop evidence-add TASK_ID --round N --agent AGENT_ID --type log --path evidence/check.log --description "Validation output"
+kepler-loop report-check TASK_ID --round N --agent AGENT_ID
+kepler-loop report-finalize TASK_ID --round N --agent AGENT_ID
+```
+
+Use an absolute evidence path or one relative to task Resources. Fill in the report template before checking and use registered paths for command logs and result references. Finalization records the report digest and workspace snapshot. Controller-owned leases require the Controller to pass the complete inbox JSON with `--message` when granting or releasing a lease. Send the finalized report path and digest in `LEASE_DONE`.
+
+If a command returns `FIX_REPORT_IN_CURRENT_SESSION`, fix the indicated field or file and finalize again before requesting release. Register changed evidence again and increase the report revision if the previous submission was finalized.
