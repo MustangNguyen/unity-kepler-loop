@@ -1,14 +1,15 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { posix, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendEvent } from '../state/events.js';
 import { getTask } from '../state/state-machine.js';
-import { implementationPlanSchema, type TaskContract, type ImplementationPlan } from '../validation/schemas.js';
+import { implementationPlanSchema, assetUsageManifestSchema, type TaskContract, type ImplementationPlan } from '../validation/schemas.js';
 import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
 import { contractDigest } from './finalize.js';
 import { calculateVerdict, readRunReport, resourceFile, type ReportRun } from './verdict.js';
 import { validateVisualQaCaseArtifact, visualQaRequired } from '../visual-qa.js';
+import { validateUsageGraph, createBindingReport } from '../assets/usage-scanner.js';
 
 type Stage = 'PLAN' | 'IMPLEMENT' | 'QA' | 'COLLECT';
 type Gate = 'PLAN' | 'IMPLEMENT';
@@ -197,6 +198,18 @@ function validatePlan(c: Context, run: ReportRun, entry: ReportEntry) {
   const path = planPath(run.report_path);
   const file = resourceFile(c.resources, path);
   const plan = implementationPlanSchema.parse(fileJson(c.resources, path));
+  const usagePath = resolve(c.resources, 'intake/asset-usage-manifest.json');
+  if (existsSync(usagePath)) {
+    const manifest = assetUsageManifestSchema.parse(fileJson(c.resources, usagePath));
+    if (manifest.task_id !== c.taskId) throw new Error('Asset Usage Manifest task does not match contract.');
+    if (plan.asset_plan) {
+      const ids = new Set(manifest.assets.map(a => a.asset_id));
+      for (const item of plan.asset_plan) {
+        if (!ids.has(item.asset_id)) throw new Error(`Plan references asset outside manifest: ${item.asset_id}`);
+        if (item.usage_policy === 'IMPLEMENTATION_REQUIRED' && (!item.runtime_target || !item.project_path)) throw new Error(`Required asset needs runtime target and project path: ${item.asset_id}`);
+      }
+    }
+  }
   if (!entry.evidence.some(item => item.type === 'log' && item.path === file.path)) throw new Error('Planner report must list the plan as log evidence.');
   if (plan.task_id !== c.taskId || plan.round !== c.round || plan.planner_agent_id !== run.agent_id || plan.contract_sha256 !== contractDigest(c.contract)) {
     throw new Error('Plan does not match task, round, Planner or approved contract.');
@@ -229,6 +242,24 @@ function validatePlan(c: Context, run: ReportRun, entry: ReportEntry) {
 function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: ReportEntry, accepted: Receipt, requirePass = true) {
   const plan = implementationPlanSchema.parse(fileJson(c.resources, accepted.plan_path));
   if (entry.report.plan_sha256 !== accepted.plan_sha256) throw new Error('Implementer report does not match the accepted plan digest.');
+  const usagePath = resolve(c.resources, 'intake/asset-usage-manifest.json');
+  if (existsSync(usagePath)) {
+    const manifest = assetUsageManifestSchema.parse(fileJson(c.resources, usagePath));
+    const usageAssets = manifest.assets.map(a => ({ asset_id:a.asset_id, usage_policy:a.usage_policy, required:a.required, project_asset:a.resolution.project_asset, project_path:a.resolution.project_asset?.path, expected_usage:a.expected_usage, replacement:a.replacement }));
+    const graph = validateUsageGraph(c.contract.repository.path, usageAssets);
+    if (!graph.valid) throw new Error(`Asset usage graph failed: ${graph.failures.join('; ')}`);
+    const bindingPath = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, 'asset-bindings.json');
+    mkdirSync(resolve(bindingPath, '..'), { recursive: true });
+    const generated = createBindingReport(c.taskId, usagePath, c.contract.repository.path, usageAssets);
+    writeFileSync(bindingPath, JSON.stringify(generated, null, 2));
+    const registered = entry.report.evidence.some(item => resourceFile(c.resources, item.path).path === bindingPath);
+    if (!registered) throw new Error('Implementer report must register generated asset-bindings.json evidence.');
+    if (generated.failures.length) throw new Error(`Generated asset binding report failed: ${generated.failures.join('; ')}`);
+    for (const asset of manifest.assets.filter(a => a.usage_policy === 'IMPLEMENTATION_REQUIRED')) {
+      const binding = entry.report.asset_bindings?.filter(item => item.asset_id === asset.asset_id && item.status === 'USED') ?? [];
+      if (binding.length !== 1 || !binding[0].evidence_path) throw new Error(`Missing approved asset binding: ${asset.asset_id}`);
+    }
+  }
   if (entry.report.changed_files.some(path => !inScope(path, c.contract.repository.target_paths))) throw new Error('Implementer reported changes outside approved scope.');
   const checks = entry.report.self_checks ?? [];
   const expected = requiredChecks(db, c, plan);

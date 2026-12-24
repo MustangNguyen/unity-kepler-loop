@@ -86,3 +86,9 @@ export function importAssetThroughGate(sourcePath:string, projectRoot:string, in
  const finalResult=resolveAsset({bytes:readFileSync(source),fileName:source,figma_node_id:options.figma_node_id},next,projectRoot); if(options.fileKey&&options.revision&&options.registryRoot&&finalResult.status==='MATCH') recordNodeMapping(options.registryRoot,options.fileKey,options.revision,finalResult);
  return {result:finalResult,imported_path:relative(projectRoot,destination).replaceAll('\\','/'),index:next};
 }
+export function importAssetThroughStrictGate(input:{sourcePath:string;projectRoot:string;index:AssetIndex;fileKey:string;revision:string;figmaNodeId:string;registryRoot:string}) {
+ if (!input.fileKey || !input.revision || !input.figmaNodeId || !input.registryRoot) return {result:{status:'ERROR' as const,figma_node_id:input.figmaNodeId,candidates:[],threshold:RESOLVER_THRESHOLD,elapsed_ms:0,error:'BLOCKED: provenance file_key, revision, figma_node_id and registryRoot are required.'},index:input.index};
+ const out=importAssetThroughGate(input.sourcePath,input.projectRoot,input.index,{figma_node_id:input.figmaNodeId,fileKey:input.fileKey,revision:input.revision,registryRoot:input.registryRoot});
+ if (out.result.status==='MATCH' && !existsSync(resolve(input.registryRoot,'figma',input.fileKey,'node-map.json'))) return {...out,result:{...out.result,status:'ERROR' as const,error:'BLOCKED: provenance node mapping was not recorded.'}};
+ return out;
+}

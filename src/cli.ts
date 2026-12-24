@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { evaluateReadiness, figmaResourceManifestSchema, taskContractSchema, taskIdSchema, leaseReadySchema, leaseGrantedSchema, leaseDoneSchema } from './validation/schemas.js';
+import { evaluateReadiness, figmaResourceManifestSchema, assetUsageManifestSchema, taskContractSchema, taskIdSchema, leaseReadySchema, leaseGrantedSchema, leaseDoneSchema } from './validation/schemas.js';
 import { resolveFigmaResources } from './resources/figma-resolver.js';
 import { createTask, getTask, transitionTask } from './state/state-machine.js';
 import { checkDatabaseWrite, explainDatabaseError, openDatabase } from './state/database.js';
@@ -19,13 +19,14 @@ import { currentHead, discoverWorkspace, gitRead } from './workspace/discovery.j
 import { assertWorkspace, guardTaskWorkspace, storeWorkspace } from './workspace/guard.js';
 import { acquireWorkspaceLock, assertLockAvailable, getWorkspaceLock, lockModeFor, releaseWorkspaceLock } from './workspace/locks.js';
 import { recordWorkspaceEvidence } from './workspace/evidence.js';
-import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset, recordNodeMapping, validateAssetProvenance, importAssetThroughGate } from './assets-resolver.js';
+import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset, recordNodeMapping, validateAssetProvenance, importAssetThroughGate, importAssetThroughStrictGate } from './assets-resolver.js';
 import { readFileSync as readBytes } from 'node:fs';
 import { validateVisualQaCaseArtifact, visualQaBatch, visualQaGate, visualQaPreflight, visualQaRequired, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
+import { loadUsageManifest, validateUsageGraph, scanRuntimeUsage, createBindingReport } from './assets/usage-scanner.js';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
 const reportCommands = ['report-init', 'evidence-add', 'report-check', 'report-finalize'];
-const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|visual-qa';
+const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -39,7 +40,7 @@ async function main() {
       session: { type: 'string' }, checkout: { type: 'string' }, branch: { type: 'string' }, request: { type: 'string' },
       'report-protocol': { type: 'boolean' }, message: { type: 'string' }, role: { type: 'string' },
       type: { type: 'string' }, path: { type: 'string' }, description: { type: 'string' },
-      case: { type: 'string' }, frame: { type: 'string' }, reference: { type: 'string' }, implementation: { type: 'string' }, profile: { type: 'string' }, timeout: { type: 'string' },
+      case: { type: 'string' }, frame: { type: 'string' }, reference: { type: 'string' }, implementation: { type: 'string' }, profile: { type: 'string' }, timeout: { type: 'string' }, output: { type: 'string' }, strict: { type: 'boolean' },
     },
   });
   const usage = `Usage: kepler-loop <${commands}> [args] [--adapter mock|manual|kepler]`;
@@ -79,7 +80,10 @@ async function main() {
     const file = values.file as string | undefined; if (!file) throw new Error('Provide --file PATH.');
     const projectRoot = resolve(values.project ?? process.cwd()); const projectId = values.project && !String(values.project).includes('/') ? String(values.project) : projectIdFor(projectRoot);
     const idxPath = indexPath(stateRoot, projectId); if (!existsSync(idxPath)) throw new Error(`Asset index not found: ${idxPath}. Run asset-index build first.`);
-    const result = importAssetThroughGate(file, projectRoot, loadAssetIndex(idxPath), { figma_node_id: values.node as string | undefined, fileKey: values['file-key'] as string | undefined, revision: values.revision as string | undefined, registryRoot: resolve(stateRoot, 'state/projects', projectId) });
+    const registryRoot = resolve(stateRoot, 'state/projects', projectId);
+    const result = values.strict
+      ? importAssetThroughStrictGate({ sourcePath:file, projectRoot, index:loadAssetIndex(idxPath), fileKey:String(values['file-key'] ?? ''), revision:String(values.revision ?? ''), figmaNodeId:String(values.node ?? ''), registryRoot })
+      : importAssetThroughGate(file, projectRoot, loadAssetIndex(idxPath), { figma_node_id: values.node as string | undefined, fileKey: values['file-key'] as string | undefined, revision: values.revision as string | undefined, registryRoot });
     console.log(JSON.stringify({ status: result.result.status, imported_path: result.imported_path, result: result.result })); if (result.result.status === 'AMBIGUOUS' || result.result.status === 'ERROR') process.exitCode = 2; return;
   }
   if (command === 'asset-audit') {
@@ -87,6 +91,24 @@ async function main() {
     const projectId = values.project && !String(values.project).includes('/') ? String(values.project) : projectIdFor(projectRoot);
     const result = validateAssetProvenance(resolve(stateRoot, 'state/projects', projectId), projectRoot, values.task as string | undefined);
     console.log(JSON.stringify(result)); if (!result.valid) process.exitCode = 1; return;
+  }
+  if (command === 'asset-usage') {
+    const sub = first;
+    const projectRoot = resolve(values.project ?? process.cwd());
+    const manifestPath = resolve(values.file ?? values.path ?? resolve(stateRoot, 'resources/tasks', String(values.task ?? second ?? ''), 'intake/asset-usage-manifest.json'));
+    if (!existsSync(manifestPath)) throw new Error(`Asset Usage Manifest not found: ${manifestPath}`);
+    const manifest = assetUsageManifestSchema.parse(loadUsageManifest(manifestPath));
+    if (sub === 'scan') return print({ manifest: manifestPath, ...scanRuntimeUsage(projectRoot, manifest.assets) });
+    if (sub === 'bindings') {
+      const output = values.output as string | undefined; if (!output) throw new Error('Provide --output PATH.');
+      const report = createBindingReport(String(values.task ?? second ?? ''), manifestPath, projectRoot, manifest.assets);
+      mkdirSync(resolve(output, '..'), { recursive: true }); writeFileSync(output, JSON.stringify(report, null, 2)); print(report);
+      if (report.failures.length) process.exitCode = 1; return;
+    }
+    if (sub === 'validate') {
+      const result = validateUsageGraph(projectRoot, manifest.assets); print(result); if (!result.valid) process.exitCode = 1; return;
+    }
+    throw new Error('Usage: kepler-loop asset-usage scan|validate --file MANIFEST --project PROJECT');
   }
   if (command === 'asset-resolve') {
     const taskId = String(values.task ?? first ?? ''); const file = values.file as string | undefined;
