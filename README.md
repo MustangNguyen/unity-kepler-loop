@@ -17,7 +17,7 @@ kepler-loop controller --ticket ./ticket.md
 kepler-loop status TASK_ID
 ```
 
-The launcher uses the current checkout for agent work and keeps state and locks under the linked `kepler-loop` installation. For a different state location, pass `--controller-root PATH`. Add `--ui` for Figma work or `--workspace-owner user` for a user-managed checkout. Owner and checkout mode are audit fields. To run without registering a command, invoke `/path/to/kepler-loop/bin/kepler-loop.js` with the same arguments.
+The launcher uses the current checkout for agent work and keeps state and locks under that checkout by default. For a shared or different state location, pass `--controller-root PATH`. Add `--ui` for Figma work or `--workspace-owner user` for a user-managed checkout. Owner and checkout mode are audit fields. To run without registering a command, invoke `/path/to/kepler-loop/bin/kepler-loop.js` with the same arguments.
 
 Attach the current checkout and the files listed in `task_resources` to the Kepler Task. Paste the generated `controller_prompt` as the first message and press **Start**. The Controller must be able to start sessions on that exact existing checkout without asking Kepler to create another. See [Kepler Tasks and Resources](https://help.gitkraken.com/kepler/tasks-and-resources/).
 
@@ -88,6 +88,8 @@ kepler-loop asset-resolve --task TASK_ID --project PROJECT_PATH \
 kepler-loop asset-audit --project PROJECT_PATH --controller-root CONTROLLER_ROOT
 ```
 
+Figma catalogs may also attach reusable resources to a file. Each resource records `id`, `kind`, local `path`, SHA-256, and optional frame or node IDs. The resolver copies these records into `intake/figma-resource-manifest.json`, so later sessions can read the same approved files instead of capturing them again.
+
 The index uses byte SHA-256, normalized RGBA/SVG fingerprints, deterministic pixel comparison at `0.9995`, candidate keys, incremental mtime/size caching, and atomic registry writes under `state/projects/<repo-id>/`.
 
 ## Visual QA gate
@@ -98,7 +100,9 @@ UI contracts with `design_reference.required: true` must define `visual_qa.cases
 kepler-loop visual-qa preflight --task TASK_ID
 kepler-loop visual-qa compare --task TASK_ID --case CASE_ID --round 1
 kepler-loop visual-qa batch --task TASK_ID --round 1
-kepler-loop visual-qa status --task TASK_ID
+kepler-loop visual-qa status --task TASK_ID --round 1
 ```
 
-Each compare writes normalized `report.json`, `report.md`, diff and heatmap under `resources/tasks/TASK_ID/evidence/round-N/visual-qa/CASE_ID/`. Collection and integration block until every required case has a passing report.
+The Tester owns the Visual QA commands for tasks that require them. The Planner records cases and capture steps, and the Implementer hands off reproduction steps. The Tester captures the current candidate and runs `compare --implementation SCREENSHOT` for each required case. The Reviewer reads the current round's reports, screenshots and diffs. The Integrator reads the accepted reports. Paths passed to `--implementation` can be absolute or relative to the task resources.
+
+Successful comparisons write `report.json`, `report.md`, the annotated diff and the heatmap under `resources/tasks/TASK_ID/evidence/round-N/visual-qa/CASE_ID/`. Collection and integration require passing evidence for every required case in the reviewed round.
