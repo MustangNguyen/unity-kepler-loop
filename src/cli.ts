@@ -19,9 +19,10 @@ import { acquireWorkspaceLock, assertLockAvailable, getWorkspaceLock, lockModeFo
 import { recordWorkspaceEvidence } from './workspace/evidence.js';
 import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset, recordNodeMapping, validateAssetProvenance, importAssetThroughGate } from './assets-resolver.js';
 import { readFileSync as readBytes } from 'node:fs';
+import { visualQaBatch, visualQaGate, visualQaPreflight, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
-const commands = 'init|intake|controller|workspace-check|agent-lock|agent-unlock|validate-task|resource-resolve|dispatch|record-sessions|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit';
+const commands = 'init|intake|controller|workspace-check|agent-lock|agent-unlock|validate-task|resource-resolve|dispatch|record-sessions|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|visual-qa';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -32,10 +33,23 @@ async function main() {
       ui: { type: 'boolean' }, help: { type: 'boolean' },
       'controller-root': { type: 'string' }, project: { type: 'string' }, file: { type: 'string' }, task: { type: 'string' }, node: { type: 'string' }, 'file-key': { type: 'string' }, revision: { type: 'string' }, 'workspace-owner': { type: 'string' },
       agent: { type: 'string' }, token: { type: 'string' }, unity: { type: 'boolean' }, catalog: { type: 'string' }, 'mcp-server': { type: 'string' }, 'access-scope': { type: 'string' },
+      case: { type: 'string' }, frame: { type: 'string' }, reference: { type: 'string' }, implementation: { type: 'string' }, profile: { type: 'string' }, timeout: { type: 'string' },
     },
   });
   const usage = `Usage: kepler-loop <${commands}> [args] [--adapter mock|manual|kepler]`;
   const stateRoot = resolve(values['controller-root'] ?? process.cwd());
+  if (command === 'visual-qa') {
+    const sub = first; const taskId = String(values.task ?? second ?? '');
+    if (!taskId) throw new Error('Visual QA task ID is required (use --task TASK_ID).');
+    if (sub === 'preflight') return print(visualQaPreflight(stateRoot, taskId));
+    if (sub === 'status') return print(visualQaStatus(stateRoot, taskId));
+    if (sub === 'batch') return print(visualQaBatch(stateRoot, taskId, Number(values.round ?? 1)));
+    if (sub === 'compare') {
+      const caseId = String(values.case ?? values.frame ?? ''); if (!caseId) throw new Error('Provide --case CASE_ID.');
+      return print(runVisualQaCompare(stateRoot, taskId, caseId, { reference: values.reference as string | undefined, implementation: values.implementation as string | undefined, round: Number(values.round ?? 1), timeoutMs: Number(values.timeout ?? 300000) }));
+    }
+    throw new Error('Usage: kepler-loop visual-qa preflight|compare|batch|status --task TASK_ID');
+  }
   if (command === 'asset-index') {
     const sub = first;
     if (sub === 'build') {
