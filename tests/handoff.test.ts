@@ -1,0 +1,413 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openDatabase } from '../src/state/database.js';
+import { listEvents } from '../src/state/events.js';
+import type { AgentReport } from '../src/validation/schemas.js';
+
+const taskId = 'ui-handoff';
+const planner = 'agent-001';
+const implementer = 'agent-002';
+const tester = 'agent-003';
+const reviewer = 'agent-004';
+const figmaUrl = 'https://www.figma.com/design/example';
+const prefab = 'src/Screen.prefab';
+const planFile = `reports/round-001/${planner}.plan.json`;
+
+function setup(t: TestContext, extraCheck = false, staged = true) {
+  const temp = mkdtempSync(join(tmpdir(), 'kepler-handoff-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const checkout = join(temp, 'checkout');
+  const controller = join(temp, 'controller');
+  const database = join(controller, 'state/loop.db');
+  const resources = join(controller, 'resources', 'tasks', taskId);
+  const cli = ['--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../src/index.ts', import.meta.url)),
+    '--controller-root', controller];
+  const options = { cwd: checkout, encoding: 'utf8' as const };
+  const exec = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [...cli, ...args], options));
+  const reject = (...args: string[]) => {
+    const result = spawnSync(process.execPath, [...cli, ...args], options);
+    assert.equal(result.status, 1, result.stdout || result.stderr);
+    return result.stderr;
+  };
+  const file = (path: string, value: unknown) => {
+    const absolute = join(resources, path);
+    mkdirSync(dirname(absolute), { recursive: true });
+    writeFileSync(absolute, JSON.stringify(value));
+    return absolute;
+  };
+  const sessions = new Map<string, string>();
+  const receipt = (entries: Record<string, string>, round = 1) => {
+    file(`session-receipt-round-${round}.json`, entries);
+    const result = exec('record-sessions', taskId, '--round', String(round));
+    for (const [agent, session] of Object.entries(entries)) sessions.set(`${round}/${agent}`, session);
+    return result;
+  };
+  const leases = new Map<string, { agent: string; round: string; session: string }>();
+  const lock = (agent: string, ...flags: string[]) => {
+    const round = flags.includes('--round') ? flags[flags.indexOf('--round') + 1] : '1';
+    const session = sessions.get(`${round}/${agent}`)!;
+    const grant = exec('controller-lock', taskId, '--agent', agent, '--session', session, '--checkout', checkout,
+      '--branch', 'main', '--request', randomUUID(), ...flags);
+    leases.set(grant.token, { agent, round, session });
+    return grant;
+  };
+  const unlock = (token: string) => {
+    const { agent, round, session } = leases.get(token)!;
+    const result = exec('controller-unlock', taskId, '--token', token, '--agent', agent, '--round', round, '--session', session);
+    assert.equal(result.released, true);
+    assert.equal(result.violation, undefined);
+  };
+  const report = (agent: string, role: AgentReport['role'], overrides: Partial<AgentReport> = {}, round = 1) =>
+    file(`reports/round-${String(round).padStart(3, '0')}/${agent}.json`, {
+      task_id: taskId, round, agent_id: agent, role,
+      status: 'PASS', summary: 'Handoff smoke fixture', findings: [], evidence: [], commands: [],
+      changed_files: [], next_action: 'DONE', commit: null, created_at: new Date().toISOString(),
+      ...overrides,
+    } satisfies AgentReport);
+  const handoff = (round = 1) => exec('handoff-check', taskId, '--round', String(round));
+  const actions = (manifest: string): Record<string, { role: string; prompt: string }> =>
+    JSON.parse(readFileSync(manifest, 'utf8')).actions;
+
+  mkdirSync(join(checkout, 'src'), { recursive: true });
+  writeFileSync(join(checkout, prefab), 'Existing UI\n');
+  execFileSync('git', ['init', '-q', '-b', 'main'], options);
+  execFileSync('git', ['add', '--', prefab], options);
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial UI'], options);
+  const ticket = join(temp, 'ticket.md');
+  writeFileSync(ticket, '# Update UI through the existing entry point\n');
+  const bootstrap = exec('controller', taskId, '--ticket', ticket, ...(staged ? ['--ui'] : []));
+  if (staged) assert.match(readFileSync(bootstrap.controller_prompt, 'utf8'), /handoff-check/);
+
+  file('intake/figma-resource-manifest.json', {
+    schema_version: 1, task_id: taskId, status: 'RESOLVED', mcp_server: 'figma', candidates: [],
+    figma_files: [{ file_key: 'example', url: figmaUrl, revision: 'design-rev-1', access_verified: true }],
+    frames: [{ name: 'Screen', node_id: '1:2', file_key: 'example', match_method: 'exact', confidence: 1 }],
+    nodes: [],
+  });
+  file('intake/task-contract.json', {
+    task_id: taskId, title: 'Update screen', objective: 'Use the existing UI entry point',
+    priority: 'medium', deadline: null, readiness: 'READY',
+    repository: { path: checkout, base_branch: 'main', target_paths: ['src'] },
+    figma: { url: figmaUrl, file_key: 'example', revision: 'design-rev-1', frames: [{ name: 'Screen', node_id: '1:2', viewport: null }] },
+    design_reference: {
+      required: true, figma_hints: { file_url: figmaUrl, file_name: null, frame_names: ['Screen'], node_names: [], descriptions: [], reference_images: [] },
+    },
+    scope: ['Update the existing UI'], out_of_scope: [], assumptions: [], blocking_questions: [],
+    acceptance_criteria: [
+      { id: 'AC-1', required: true, description: 'Screen opens and closes', verification: 'Run a smoke check' },
+      ...(extraCheck ? [{ id: 'AC-2', required: true, description: 'Tab still switches', verification: 'Switch tabs' }] : []),
+    ],
+    validation_commands: [{ name: 'diff-check', command: 'git diff --check', timeout_seconds: 30 }],
+    required_evidence: ['UI smoke log'],
+    visual_qa: { cases: [{
+      case_id: 'screen', figma_file_key: 'example', figma_revision: 'design-rev-1', figma_node_id: '1:2',
+      reference_image: 'evidence/screen-reference.png', implementation_image: 'evidence/screen-capture.png',
+      viewport: { width: 1080, height: 2160, scale: 1 }, thresholds: { max_difference: 0.02, min_similarity: 0.98 },
+      required: true,
+    }] },
+  });
+  assert.equal(exec('validate-task', taskId, '--ui').readiness, 'READY');
+  const db = openDatabase(database);
+  let contractDigest: unknown;
+  try {
+    contractDigest = listEvents(db, taskId).find(event => event.type === 'CONTRACT_APPROVED')?.payload.sha256;
+  } finally {
+    db.close();
+  }
+  assert.match(String(contractDigest), /^[0-9a-f]{64}$/);
+  function submitPlan(targetPaths = [prefab], revision = 1, round = 1) {
+    const roundPlan = round === 1 ? planFile : `reports/round-${String(round).padStart(3, '0')}/${planner}.plan.json`;
+    const path = file(roundPlan, {
+      schema_version: 1, task_id: taskId, round, planner_agent_id: planner,
+      contract_sha256: contractDigest, objective: 'Keep the existing UI entry point',
+      entry_point: 'Existing UI button', steps: ['Update layout'], preserve: ['Close behavior'],
+      references: ['Approved Figma frame 1:2'], asset_notes: ['Reuse project assets'], target_paths: targetPaths,
+      checks: [
+        { id: 'open-close', acceptance_ids: ['AC-1'], method: { kind: 'manual', instructions: 'Open and close the screen' },
+          expected: 'The screen closes from its existing button', evidence_type: 'log', stage: 'self_check' },
+        ...(extraCheck ? [{ id: 'switch-tab', acceptance_ids: ['AC-2'], method: { kind: 'manual', instructions: 'Switch tabs' },
+          expected: 'The selected tab changes', evidence_type: 'log', stage: 'self_check' }] : []),
+      ],
+    });
+    report(planner, 'planner', { revision, evidence: [{ type: 'log', path: roundPlan, description: 'Implementation plan' }] }, round);
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
+  }
+  function submitSelfCheck(agent: string, planDigest: string, revision = 1, round = 1,
+    checkIds = extraCheck ? ['open-close', 'switch-tab'] : ['open-close']) {
+    const path = `evidence/round-${String(round).padStart(3, '0')}/implementer-smoke.log`;
+    file(path, `Passed: ${checkIds.join(', ')}`);
+    report(agent, 'implementer', {
+      plan_sha256: planDigest, self_checks: checkIds.map(id => ({ id, status: 'PASS', evidence_path: path })),
+      evidence: [{ type: 'log', path, description: 'Smoke checks' }],
+      changed_files: [prefab], revision,
+    }, round);
+  }
+  function submitVisualQa(round = 1) {
+    // Simulate the tester's independently generated visual QA artifacts.
+    const visual = `evidence/round-${String(round).padStart(3, '0')}/visual-qa/screen`;
+    file(`${visual}/diff.png`, 'fixture diff');
+    file(`${visual}/heatmap.png`, 'fixture heatmap');
+    file(`${visual}/report.json`, {
+      schema_version: 1, task_id: taskId, case_id: 'screen', status: 'PASS',
+      outputs: { diff_image: `${visual}/diff.png`, heatmap: `${visual}/heatmap.png` },
+    });
+  }
+  return { checkout, resources, file, exec, reject, receipt, lock, unlock, report, handoff, actions, submitPlan, submitSelfCheck, submitVisualQa };
+}
+
+test('controller leases require a recorded session and reject replay after release', t => {
+  const f = setup(t);
+  const batch = f.exec('dispatch', taskId);
+  const action = f.actions(batch.manifest)[planner];
+  assert.match(action.prompt, /LEASE_READY/);
+  assert.doesNotMatch(action.prompt, /storage-check|agent-lock|agent-unlock/);
+  const request = randomUUID();
+  const grantArgs = ['controller-lock', taskId, '--agent', planner, '--checkout', f.checkout, '--branch', 'main', '--request', request];
+  assert.match(f.reject(...grantArgs, '--session', 'planner-session'), /LEASE_SESSION_MISMATCH/);
+  f.receipt({ [planner]: 'planner-session' });
+  assert.match(f.reject('agent-lock', taskId, '--agent', planner), /CONTROLLER_LOCK_REQUIRED/);
+  assert.match(f.reject(...grantArgs, '--session', 'wrong-session'), /LEASE_SESSION_MISMATCH/);
+  assert.match(f.reject(...grantArgs, '--session', 'planner-session', '--branch', 'wrong-branch'), /LEASE_WORKSPACE_MISMATCH/);
+  const grant = f.exec(...grantArgs, '--session', 'planner-session');
+  assert.equal(grant.event, 'LEASE_GRANTED');
+  assert.equal(grant.request_id, request);
+  assert.equal(f.exec(...grantArgs, '--session', 'planner-session').token, grant.token);
+  const releaseArgs = ['controller-unlock', taskId, '--agent', planner, '--token', grant.token];
+  assert.match(f.reject(...releaseArgs, '--session', 'wrong-session'), /LEASE_SESSION_MISMATCH/);
+  assert.match(f.reject(...releaseArgs, '--session', 'planner-session'), /LEASE_REPORT_MISSING/);
+  assert.match(f.reject('agent-unlock', taskId, '--token', grant.token), /CONTROLLER_LOCK_REQUIRED/);
+  f.submitPlan();
+  assert.equal(f.exec(...releaseArgs, '--session', 'planner-session').released, true);
+  assert.equal(f.exec(...releaseArgs, '--session', 'planner-session').released, false);
+  assert.match(f.reject(...grantArgs, '--session', 'planner-session'), /LEASE_REQUEST_ALREADY_USED/);
+  assert.deepEqual(f.handoff().launchable, [implementer]);
+});
+
+test('retrying a legacy blocked implementer gates QA in the new round', t => {
+  const f = setup(t, false, false);
+  const legacy = f.exec('dispatch', taskId);
+  assert.deepEqual(Object.keys(f.actions(legacy.manifest)), [planner, implementer, tester, reviewer]);
+  f.receipt({ [planner]: 'old-plan', [implementer]: 'old-write', [tester]: 'old-test', [reviewer]: 'old-review' });
+  f.report(planner, 'planner');
+  f.report(implementer, 'implementer', { status: 'BLOCKED', next_action: 'BLOCKED' });
+  f.report(tester, 'tester', { status: 'BLOCKED', next_action: 'BLOCKED' });
+  f.report(reviewer, 'reviewer', { status: 'BLOCKED', next_action: 'BLOCKED' });
+  assert.equal(f.exec('collect', taskId).task.status, 'BLOCKED');
+  const priorReport = join(f.resources, 'reports', 'round-001', `${implementer}.json`);
+  const priorContent = readFileSync(priorReport, 'utf8');
+
+  const retry = f.exec('retry-blocked', taskId);
+  assert.equal(retry.round, 2);
+  assert.deepEqual(retry.launchable, [planner]);
+  assert.match(retry.storage_check, /storage-check/);
+  assert.match(f.reject('handoff-check', taskId), /staged execution rounds only/);
+  f.receipt({ [planner]: 'retry-plan' }, 2);
+  const plannerLock = f.lock(planner, '--round', '2');
+  const planDigest = f.submitPlan([prefab], 1, 2);
+  f.unlock(plannerLock.token);
+  assert.deepEqual(f.handoff(2).launchable, [implementer]);
+  f.receipt({ [implementer]: 'retry-write' }, 2);
+  f.report(implementer, 'implementer', {
+    status: 'BLOCKED', next_action: 'BLOCKED', summary: 'CONTROLLER_STORAGE_READONLY',
+  }, 2);
+  const blocked = f.handoff(2);
+  assert.equal(blocked.status, 'BLOCKED');
+  assert.equal(blocked.reason, 'CONTROLLER_STORAGE_READONLY');
+  f.reject('agent-lock', taskId, '--agent', tester, '--round', '2');
+
+  const writerLock = f.lock(implementer, '--round', '2', '--unity');
+  writeFileSync(join(f.checkout, prefab), 'Implemented UI\n');
+  f.submitSelfCheck(implementer, planDigest, 2, 2);
+  assert.equal(f.handoff(2).status, 'WAITING');
+  f.unlock(writerLock.token);
+  assert.deepEqual(f.handoff(2).launchable, [tester, reviewer]);
+  assert.equal(readFileSync(priorReport, 'utf8'), priorContent);
+});
+
+test('a staged UI round withholds QA until the Implementer fixes a failed self-check and hands off fresh evidence', t => {
+  const f = setup(t);
+  const planned = f.exec('dispatch', taskId);
+  assert.deepEqual(Object.keys(f.actions(planned.manifest)), [planner]);
+  f.reject('workspace-check', taskId, '--agent', implementer);
+  f.reject('agent-lock', taskId, '--agent', tester);
+  f.reject('agent-lock', taskId, '--agent', planner);
+  f.file('session-receipt-round-1.json', { [planner]: 'session-plan', [implementer]: 'session-early' });
+  f.reject('record-sessions', taskId);
+  f.receipt({ [planner]: 'session-plan' });
+  assert.equal(f.handoff().status, 'WAITING');
+  let planLock = f.lock(planner);
+  f.submitPlan(['ProjectSettings/OutsideScope.asset']);
+  assert.equal(f.handoff().status, 'WAITING');
+  f.unlock(planLock.token);
+  const invalidPlan = f.handoff();
+  assert.equal(invalidPlan.status, 'REWORK');
+  assert.match(invalidPlan.reason, /outside approved scope/i);
+  f.reject('workspace-check', taskId, '--agent', implementer);
+  planLock = f.lock(planner);
+  const planDigest = f.submitPlan([prefab], 2);
+  f.unlock(planLock.token);
+
+  const implementation = f.handoff();
+  assert.equal(implementation.status, 'READY');
+  const implementationActions = f.actions(implementation.manifest);
+  assert.match(implementationActions[implementer].prompt, /agent-001\.plan\.json/);
+  assert.equal(implementationActions[tester], undefined);
+  assert.equal(implementationActions[reviewer], undefined);
+  assert.equal(f.handoff().manifest, implementation.manifest);
+  const acceptedPlanPath = join(f.resources, planFile);
+  const acceptedPlan = readFileSync(acceptedPlanPath);
+  writeFileSync(acceptedPlanPath, Buffer.concat([acceptedPlan, Buffer.from('\n')]));
+  f.reject('workspace-check', taskId, '--agent', implementer);
+  writeFileSync(acceptedPlanPath, acceptedPlan);
+  f.file('session-receipt-round-1.json', { [implementer]: 'session-plan' });
+  f.reject('record-sessions', taskId);
+  f.receipt({ [implementer]: 'session-write' });
+
+  let writeLock = f.lock(implementer, '--unity');
+  assert.equal(writeLock.mode, 'unity');
+  writeFileSync(join(f.checkout, prefab), 'UI initially fails to close\n');
+  f.report(implementer, 'implementer', {
+    plan_sha256: planDigest, status: 'FAIL', next_action: 'REPAIR',
+    self_checks: [{ id: 'open-close', status: 'FAIL', reason: 'Close action failed' }],
+    changed_files: [prefab], revision: 1,
+  });
+  f.unlock(writeLock.token);
+  assert.equal(f.handoff().status, 'REWORK');
+  f.reject('workspace-check', taskId, '--agent', tester);
+  f.reject('collect', taskId);
+
+  writeLock = f.lock(implementer, '--unity');
+  writeFileSync(join(f.checkout, prefab), 'Updated UI closes\n');
+  f.submitSelfCheck(implementer, planDigest, 2);
+  f.unlock(writeLock.token);
+  const qa = f.handoff();
+  assert.equal(qa.status, 'READY');
+  assert.equal(f.actions(qa.manifest)[tester].role, 'tester');
+  assert.equal(f.actions(qa.manifest)[reviewer].role, 'reviewer');
+  assert.match(f.actions(qa.manifest)[tester].prompt, /agent-002\.json/);
+  const recovered = f.exec('recover', taskId).tasks[0];
+  assert.equal(recovered.current_round, 1);
+  assert.equal(recovered.runs.find((run: { agent_id: string }) => run.agent_id === implementer).session_id, 'session-write');
+
+  f.receipt({ [tester]: 'session-test', [reviewer]: 'session-review' });
+  const testerLock = f.lock(tester);
+  f.report(tester, 'tester');
+  f.submitVisualQa();
+  f.unlock(testerLock.token);
+  const reviewerLock = f.lock(reviewer);
+  f.report(reviewer, 'reviewer');
+  f.unlock(reviewerLock.token);
+
+  // Same Git status, different bytes: a stale report must block QA and collection.
+  writeFileSync(join(f.checkout, prefab), 'Unexpected late edit\n');
+  assert.match(f.reject('workspace-check', taskId, '--agent', tester), /checkout|fingerprint|changed/i);
+  assert.match(f.reject('collect', taskId), /checkout|fingerprint|changed/i);
+
+  writeLock = f.lock(implementer, '--unity');
+  writeFileSync(join(f.checkout, prefab), 'Updated UI closes after late edit\n');
+  f.submitSelfCheck(implementer, planDigest, 3);
+  f.unlock(writeLock.token);
+  assert.equal(f.handoff().status, 'READY');
+  assert.match(f.reject('collect', taskId), /checkout|fingerprint|changed/i);
+
+  // The same QA slots must recheck the new candidate before collection.
+  const retest = f.lock(tester);
+  f.report(tester, 'tester', { revision: 2 });
+  f.submitVisualQa();
+  f.unlock(retest.token);
+  const rereview = f.lock(reviewer);
+  f.report(reviewer, 'reviewer', { revision: 2 });
+  f.unlock(rereview.token);
+
+  const collected = f.exec('collect', taskId);
+  assert.equal(collected.collected, 4);
+  assert.equal(collected.verdict.status, 'PASS');
+  const integration = f.exec('integrate', taskId);
+  assert.equal(integration.round, 2);
+  assert.deepEqual(Object.values(f.actions(integration.manifest)).map(action => action.role), ['integrator']);
+  f.receipt({ [planner]: 'session-integrate' }, 2);
+  const integrationLock = f.lock(planner, '--round', '2');
+  f.report(planner, 'integrator', {}, 2);
+  f.unlock(integrationLock.token);
+});
+
+test('repair inherits the accepted plan, rechecks before opening the affected tester, and preserves slots on restart', t => {
+  const f = setup(t, true);
+  f.exec('dispatch', taskId);
+  f.receipt({ [planner]: 'round-one-plan' });
+  const planLock = f.lock(planner);
+  const planDigest = f.submitPlan();
+  f.unlock(planLock.token);
+  assert.equal(f.handoff().status, 'READY');
+  f.receipt({ [implementer]: 'round-one-implementer' });
+  let writer = f.lock(implementer, '--unity');
+  writeFileSync(join(f.checkout, prefab), 'UI opens and closes once\n');
+  f.submitSelfCheck(implementer, planDigest, 1, 1, ['open-close']);
+  f.unlock(writer.token);
+  const incomplete = f.handoff();
+  assert.equal(incomplete.status, 'REWORK');
+  assert.match(incomplete.reason, /switch-tab/);
+  writer = f.lock(implementer, '--unity');
+  f.submitSelfCheck(implementer, planDigest, 2);
+  f.unlock(writer.token);
+  assert.equal(f.handoff().status, 'READY');
+
+  f.receipt({ [tester]: 'round-one-tester', [reviewer]: 'round-one-reviewer' });
+  const testLock = f.lock(tester);
+  f.report(tester, 'tester', {
+    status: 'FAIL', next_action: 'REPAIR',
+    findings: [{ id: 'F-1', severity: 'high', category: 'test', file: prefab, line: 1,
+      message: 'Reopening fails', suggested_action: 'Verify AC-1 after reopening the screen' }],
+  });
+  f.submitVisualQa();
+  f.unlock(testLock.token);
+  const reviewLock = f.lock(reviewer);
+  f.report(reviewer, 'reviewer');
+  f.unlock(reviewLock.token);
+  assert.equal(f.exec('collect', taskId).verdict.status, 'FAIL');
+
+  const repair = f.exec('repair', taskId, '--round', '1');
+  assert.equal(repair.round, 2);
+  assert.deepEqual(repair.runs.map((run: { role: string }) => run.role).sort(), ['implementer', 'tester']);
+  const actions = f.actions(repair.manifest);
+  const repairWriter = Object.keys(actions).find(id => actions[id].role === 'implementer');
+  assert.ok(repairWriter);
+  const repairTester = repair.runs.find((run: { role: string }) => run.role === 'tester').agent_id;
+  assert.equal(actions[repairTester], undefined);
+  assert.match(actions[repairWriter].prompt, /agent-001\.plan\.json/);
+  f.reject('agent-lock', taskId, '--round', '2', '--agent', repairTester);
+  f.file('session-receipt-round-2.json', { [repairWriter]: 'round-one-implementer' });
+  f.reject('record-sessions', taskId, '--round', '2');
+  f.receipt({ [repairWriter]: 'round-two-implementer' }, 2);
+
+  const recovered = f.exec('recover', taskId).tasks[0];
+  assert.equal(recovered.current_round, 2);
+  assert.ok(recovered.handoff);
+  assert.equal(recovered.runs.find((r: { agent_id: string }) => r.agent_id === repairWriter).session_id, 'round-two-implementer');
+  const retried = f.exec('repair', taskId, '--round', '1');
+  assert.deepEqual(retried.runs.map((r: { agent_id: string }) => r.agent_id), repair.runs.map((r: { agent_id: string }) => r.agent_id));
+  assert.equal(f.handoff(2).status, 'WAITING');
+
+  const repairLock = f.lock(repairWriter, '--round', '2', '--unity');
+  writeFileSync(join(f.checkout, prefab), 'UI opens and closes repeatedly\n');
+  f.submitSelfCheck(repairWriter, planDigest, 1, 2, ['open-close']);
+  f.unlock(repairLock.token);
+  const qa = f.handoff(2);
+  assert.equal(qa.status, 'READY');
+  assert.equal(f.actions(qa.manifest)[repairTester].role, 'tester');
+  assert.match(f.actions(qa.manifest)[repairTester].prompt, /reports\/round-001/);
+  f.receipt({ [repairTester]: 'round-two-tester' }, 2);
+  const reTest = f.lock(repairTester, '--round', '2');
+  f.report(repairTester, 'tester', {}, 2);
+  f.submitVisualQa(2);
+  f.unlock(reTest.token);
+  const verdict = f.exec('collect', taskId, '--round', '2');
+  assert.equal(verdict.collected, 2);
+  assert.equal(verdict.verdict.status, 'PASS');
+});

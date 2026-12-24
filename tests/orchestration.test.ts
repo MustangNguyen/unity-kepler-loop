@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,11 +46,14 @@ test('Controller handoff keeps the batch prepared until real session IDs are rep
   initRepo(root);
   mkdirSync(join(root, 'src'));
   writeFileSync(join(root, 'ticket.md'), '# Smoke ticket');
-  const bootstrap = exec('controller', 't', '--ticket', 'ticket.md', '--ui');
+  const bootstrap = exec('controller', 't', '--ticket', 'ticket.md');
   assert.equal(bootstrap.status, 'awaiting_kepler_start');
   const prompt = readFileSync(bootstrap.controller_prompt, 'utf8');
   assert.match(prompt, /session_start/);
-  assert.match(prompt, /validate-task t --ui/);
+  assert.match(prompt, /validate-task t/);
+  assert.match(prompt, /Never return NEEDS_CLARIFICATION with an empty questions array/);
+  assert.match(prompt, /After Resource Resolver finishes, have BA complete/);
+  assert.ok(prompt.indexOf('Resource Resolver session after BA READY') < prompt.indexOf('validate-task t'));
   const attachments = JSON.parse(readFileSync(bootstrap.task_resources, 'utf8')).attach;
   for (const path of attachments) assert.ok(readFileSync(path, 'utf8').trim());
   const taskRoot = join(controllerRoot, 'resources', 'tasks', 't');
@@ -83,6 +86,24 @@ test('Controller handoff keeps the batch prepared until real session IDs are rep
   assert.equal(manifest.actions['agent-002'].lock, 'write');
   assert.deepEqual(manifest.actions['agent-002'].workspace, bootstrap.workspace);
   assert.doesNotMatch(prompt, /worktree_create/);
+  assert.equal(exec('storage-check', 't').writable, true);
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const state = join(controllerRoot, 'state');
+    chmodSync(state, 0o555);
+    try {
+      assert.match(fail('workspace-check', 't', '--agent', 'agent-002').stderr, /CONTROLLER_STORAGE_READONLY:.*loop\.db/);
+      assert.match(fail('agent-lock', 't', '--agent', 'agent-004').stderr, /CONTROLLER_STORAGE_READONLY:.*loop\.db/);
+    } finally {
+      chmodSync(state, 0o775);
+    }
+  }
+  const database = openDatabase(join(controllerRoot, 'state', 'loop.db'));
+  try {
+    assert.equal(database.prepare("SELECT name FROM sqlite_master WHERE name='kepler_storage_probe'").get(), undefined);
+    assert.equal(database.prepare('SELECT token FROM workspace_locks').get(), undefined);
+  } finally {
+    database.close();
+  }
   const writer = exec('agent-lock', 't', '--agent', 'agent-002');
   assert.match(fail('workspace-check', 't', '--agent', 'agent-003').stderr, /LOCK_BUSY/);
   assert.match(fail('agent-lock', 't', '--agent', 'agent-003').stderr, /LOCK_BUSY/);
