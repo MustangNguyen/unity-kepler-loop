@@ -8,6 +8,7 @@ import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
 import { figmaResourceManifestSchema, taskContractSchema, type TaskContract } from '../validation/schemas.js';
 import { calculateVerdict, collectReports, writeEvidenceManifest } from './verdict.js';
 import { projectIdFor, validateAssetProvenance } from '../assets-resolver.js';
+import { visualQaGate } from '../visual-qa.js';
 
 export function assertNoAgentLocks(db: DatabaseSync, taskId: string) {
   if (db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? LIMIT 1').get(taskId)) {
@@ -25,6 +26,11 @@ export function reviewBatch(db: DatabaseSync, taskId: string, round: number, res
   if (task.status === 'EXECUTING') transitionTask(db, taskId, 'COLLECTING', 'reports requested', 'controller');
   if (getTask(db, taskId)?.status === 'COLLECTING') transitionTask(db, taskId, 'REVIEWING', 'reports collected', 'controller');
   const verdict = calculateVerdict(reports);
+  const visualQa = visualQaGate(resolve(resources, '..', '..', '..'), taskId, resources);
+  if (visualQa.status !== 'PASS') {
+    verdict.status = 'BLOCKED'; verdict.pass = false;
+    (verdict as any).visual_qa = visualQa;
+  }
   if (verdict.status === 'BLOCKED') transitionTask(db, taskId, 'BLOCKED', 'AGENT_BLOCKED', 'controller');
   return { reports, verdict, task: getTask(db, taskId)! };
 }
@@ -99,6 +105,8 @@ export function verifyIntegration(db: DatabaseSync, taskId: string, resources: s
       throw new Error('Integrator did not pass final validation.');
     }
     const contract = contractFor(db, resources, taskId);
+    const visualQa = visualQaGate(resolve(resources, '..', '..', '..'), taskId, resources);
+    if (visualQa.status !== 'PASS') throw new Error(`Visual QA gate ${visualQa.status}: ${JSON.stringify(visualQa.cases)}`);
     const provenance = validateAssetProvenance(resolve(resources, '..', '..', '..', 'state', 'projects', projectIdFor(task.workspace?.path ?? contract.repository.path)), task.workspace?.path ?? contract.repository.path, taskId);
     if (!provenance.valid) throw new Error(`Asset provenance validation failed: ${provenance.failures.join('; ')}`);
     const snapshotPath = resolve(resources, 'evidence', `round-${String(task.current_round).padStart(3, '0')}`, `${run.agent_id}.workspace.json`);

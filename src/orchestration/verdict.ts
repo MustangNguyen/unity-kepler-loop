@@ -131,7 +131,7 @@ export function collectReports(db: DatabaseSync, taskId: string, round: number, 
         }
         appendEvent(db, taskId, 'REPORT_ACCEPTED', { round, run_id: run.id, revision, digest });
       }
-      db.prepare('DELETE FROM evidence WHERE task_id=? AND round_id=?').run(taskId, roundId);
+      db.prepare("DELETE FROM evidence WHERE task_id=? AND round_id=? AND description NOT LIKE 'Visual QA %'").run(taskId, roundId);
       const unique = new Map<string, Evidence>();
       for (const entry of entries) for (const item of entry.evidence) unique.set(JSON.stringify(item), item);
       for (const item of unique.values()) {
