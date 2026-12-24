@@ -1,0 +1,4 @@
+# OCR add-on. PaddlePaddle currently needs a supported Python version/build.
+# Install this file from a Python version supported by PaddlePaddle.
+paddleocr>=2.7
+paddlepaddle>=2.6

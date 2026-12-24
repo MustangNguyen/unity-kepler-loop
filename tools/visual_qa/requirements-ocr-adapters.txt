@@ -1,0 +1,2 @@
+# Python 3.14-compatible OCR adapter. Uses ONNX Runtime, no PaddlePaddle.
+rapidocr-onnxruntime>=1.2

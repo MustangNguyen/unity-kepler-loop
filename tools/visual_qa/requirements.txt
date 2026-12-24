@@ -1,0 +1,4 @@
+# Core accuracy/acceleration stack (works on Python 3.14).
+opencv-python-headless>=4.8
+numpy>=1.24
+scikit-image>=0.22
