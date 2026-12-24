@@ -18,6 +18,31 @@
       "type": "string",
       "pattern": "^[a-f0-9]{64}$"
     },
+    "work_mode": {
+      "type": "string",
+      "enum": ["NEW_UI", "MODIFY_EXISTING_UI"]
+    },
+    "baseline_round": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "change_scope": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "\\S" }
+    },
+    "states": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "state": { "type": "string", "pattern": "\\S" },
+          "target": { "type": "string", "pattern": "\\S" },
+          "bindings": { "type": "array", "items": { "type": "object" } }
+        },
+        "required": ["state", "bindings"],
+        "additionalProperties": false
+      }
+    },
     "assets": {
       "type": "array",
       "items": {

@@ -23,6 +23,7 @@ import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset,
 import { readFileSync as readBytes } from 'node:fs';
 import { validateVisualQaCaseArtifact, visualQaBatch, visualQaGate, visualQaPreflight, visualQaRequired, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
 import { loadUsageManifest, validateUsageGraph, scanRuntimeUsage, createBindingReport } from './assets/usage-scanner.js';
+import { buildBindingEvidence, captureRuntimeBindings, compareBindingGraphs, createBaseline, gateBindingEvidence, loadBindingRows, serializedBindingInventory, workspaceFingerprint, type BindingExpectation, type BindingEvidence, type RuntimeBinding, type WorkMode } from './assets/binding-framework.js';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
 const reportCommands = ['report-init', 'evidence-add', 'report-check', 'report-finalize'];
@@ -40,7 +41,7 @@ async function main() {
       session: { type: 'string' }, checkout: { type: 'string' }, branch: { type: 'string' }, request: { type: 'string' },
       'report-protocol': { type: 'boolean' }, message: { type: 'string' }, role: { type: 'string' },
       type: { type: 'string' }, path: { type: 'string' }, description: { type: 'string' },
-      case: { type: 'string' }, frame: { type: 'string' }, reference: { type: 'string' }, implementation: { type: 'string' }, profile: { type: 'string' }, timeout: { type: 'string' }, output: { type: 'string' }, strict: { type: 'boolean' },
+      case: { type: 'string' }, frame: { type: 'string' }, reference: { type: 'string' }, implementation: { type: 'string' }, profile: { type: 'string' }, timeout: { type: 'string' }, output: { type: 'string' }, strict: { type: 'boolean' }, baseline: { type: 'string' }, after: { type: 'string' }, before: { type: 'string' }, 'change-scope': { type: 'string' }, 'work-mode': { type: 'string' }, state: { type: 'string' },
     },
   });
   const usage = `Usage: kepler-loop <${commands}> [args] [--adapter mock|manual|kepler]`;
@@ -96,19 +97,49 @@ async function main() {
     const sub = first;
     const projectRoot = resolve(values.project ?? process.cwd());
     const manifestPath = resolve(values.file ?? values.path ?? resolve(stateRoot, 'resources/tasks', String(values.task ?? second ?? ''), 'intake/asset-usage-manifest.json'));
-    if (!existsSync(manifestPath)) throw new Error(`Asset Usage Manifest not found: ${manifestPath}`);
-    const manifest = assetUsageManifestSchema.parse(loadUsageManifest(manifestPath));
-    if (sub === 'scan') return print({ manifest: manifestPath, ...scanRuntimeUsage(projectRoot, manifest.assets) });
-    if (sub === 'bindings') {
+    if (['scan', 'bindings', 'validate'].includes(sub ?? '')) {
+      if (!existsSync(manifestPath)) throw new Error(`Asset Usage Manifest not found: ${manifestPath}`);
+      const manifest = assetUsageManifestSchema.parse(loadUsageManifest(manifestPath));
+      if (sub === 'scan') return print({ manifest: manifestPath, ...scanRuntimeUsage(projectRoot, manifest.assets) });
+      if (sub === 'bindings') {
       const output = values.output as string | undefined; if (!output) throw new Error('Provide --output PATH.');
       const report = createBindingReport(String(values.task ?? second ?? ''), manifestPath, projectRoot, manifest.assets);
       mkdirSync(resolve(output, '..'), { recursive: true }); writeFileSync(output, JSON.stringify(report, null, 2)); print(report);
       if (report.failures.length) process.exitCode = 1; return;
+      }
+      if (sub === 'validate') {
+        const result = validateUsageGraph(projectRoot, manifest.assets); print(result); if (!result.valid) process.exitCode = 1; return;
+      }
     }
-    if (sub === 'validate') {
-      const result = validateUsageGraph(projectRoot, manifest.assets); print(result); if (!result.valid) process.exitCode = 1; return;
+    if (sub === 'inventory') {
+      const output = values.output as string | undefined;
+      const rows = serializedBindingInventory(projectRoot);
+      const result = { schema_version: 1, project: projectRoot, workspace_fingerprint: workspaceFingerprint(projectRoot), bindings: rows };
+      if (output) { mkdirSync(resolve(output, '..'), { recursive: true }); writeFileSync(output, JSON.stringify(result, null, 2)); }
+      return print(result);
     }
-    throw new Error('Usage: kepler-loop asset-usage scan|validate --file MANIFEST --project PROJECT');
+    if (sub === 'baseline') {
+      const outputDir = resolve(values.output ?? resolve(stateRoot, 'resources', 'tasks', String(values.task ?? second ?? ''), 'evidence', `round-${String(values.round ?? 1).padStart(3, '0')}`, 'baseline'));
+      const expectationPath = values.file as string | undefined;
+      const expectations = expectationPath && existsSync(expectationPath) ? (json(expectationPath) as any).assets ?? json(expectationPath) : [];
+      const rows = Array.isArray(expectations) && expectations.length ? buildBindingEvidence(projectRoot, expectations as BindingExpectation[]) : serializedBindingInventory(projectRoot).map(row => ({ asset_id: row.guid ?? row.asset_path ?? 'unresolved', source_file: row.source_file, game_object_path: row.game_object_path, component: row.component_type, field_path: row.field_path, actual_path: row.asset_path, actual_guid: row.guid, actual_file_id: row.file_id, sprite_name: row.sprite_name, status: 'USED', confidence: 1 } as BindingEvidence));
+      return print(createBaseline(String(values.task ?? second ?? ''), projectRoot, rows, outputDir));
+    }
+    if (sub === 'snapshot') {
+      const input = values.file as string | undefined; if (!input) throw new Error('Provide --file PATH to runtime binding JSON.');
+      const output = values.output as string | undefined; return print({ bindings: captureRuntimeBindings(JSON.parse(readFileSync(input, 'utf8')) as RuntimeBinding[], output) });
+    }
+    if (sub === 'diff') {
+      const before = values.before ?? values.baseline; const after = values.after ?? values.file; if (!before || !after) throw new Error('Provide --before and --after binding JSON paths.');
+      const scopeValue = values['change-scope'] as string | undefined;
+      const scope = scopeValue ? (existsSync(scopeValue) ? JSON.parse(readFileSync(scopeValue, 'utf8')) : scopeValue.split(',').map(item => item.trim()).filter(Boolean)) : [];
+      const diff = compareBindingGraphs(loadBindingRows(String(before)), loadBindingRows(String(after)), scope as string[]);
+      const mode = (values['work-mode'] ?? 'MODIFY_EXISTING_UI') as WorkMode; const gateRows = diff.filter(item => item.change !== 'UNCHANGED').map(item => item.after ?? item.before).filter(Boolean) as BindingEvidence[]; const gate = gateBindingEvidence(mode, gateRows, diff);
+      const result = { schema_version: 1, work_mode: mode, change_scope: scope, diff, gate };
+      if (values.output) { mkdirSync(resolve(String(values.output), '..'), { recursive: true }); writeFileSync(String(values.output), JSON.stringify(result, null, 2)); }
+      return print(result);
+    }
+    throw new Error('Usage: kepler-loop asset-usage scan|validate|bindings|inventory|baseline|snapshot|diff');
   }
   if (command === 'asset-resolve') {
     const taskId = String(values.task ?? first ?? ''); const file = values.file as string | undefined;

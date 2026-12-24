@@ -22,7 +22,7 @@ export interface VisualQaResult {
   reference: { path: string; figma_file_key: string; figma_revision: string; figma_node_id: string; sha256?: string };
   implementation: { path: string; sha256?: string; unity_scene?: string; capture_mode?: string };
   metrics: { similarity: number | null; difference: number | null; threshold: number | null };
-  asset_regions?: Array<{ figma_node_id:string; required_asset_id:string; similarity:number|null; threshold:number; status:VisualQaStatus; blocking_reason?:string }>;
+  asset_regions?: Array<{ figma_node_id:string; required_asset_id:string; similarity:number|null; threshold:number; status:VisualQaStatus; binding_status?:string; binding_location?:{ source_file?:string; game_object_path?:string; component?:string; field_path?:string }; actual_asset_path?:string; blocking_reason?:string }>;
   outputs: { diff_image?: string; heatmap?: string };
   blocking_reason: string | null;
 }
@@ -173,7 +173,7 @@ export function runVisualQaCompare(stateRoot: string, taskId: string, caseId: st
     if (item.asset_regions?.length) {
       const bindingPath = resolve(root, 'evidence', `round-${String(overrides.round ?? 1).padStart(3, '0')}`, 'asset-bindings.json');
       const bindingData = existsSync(bindingPath) ? readJson(bindingPath) : null;
-      result.asset_regions = item.asset_regions.map(region => { const similarity=regionSimilarity(refPath,implPath,region.bbox); const bound=!!bindingData?.bindings?.some((b:any)=>b.asset_id===region.required_asset_id&&b.status==='USED'); const status=!bound?'BLOCKED':similarity!==null&&similarity>=region.min_similarity?'PASS':similarity===null?'BLOCKED':'FAIL'; return {figma_node_id:region.figma_node_id,required_asset_id:region.required_asset_id,similarity,threshold:region.min_similarity,status,blocking_reason:status==='PASS'?undefined:!bound?'Required asset binding missing.':'Asset region similarity below threshold or unreadable.'}; });
+      result.asset_regions = item.asset_regions.map(region => { const similarity=regionSimilarity(refPath,implPath,region.bbox); const binding=bindingData?.bindings?.find((b:any)=>b.asset_id===region.required_asset_id&&b.evidence_path); const bindingStatus=binding?.status; const bound=!!binding&&bindingStatus==='USED'; const status=!binding?'BLOCKED':!bound?'FAIL':similarity!==null&&similarity>=region.min_similarity?'PASS':similarity===null?'BLOCKED':'FAIL'; return {figma_node_id:region.figma_node_id,required_asset_id:region.required_asset_id,similarity,threshold:region.min_similarity,status,binding_status:bindingStatus,binding_location:binding?{source_file:binding.source_file,game_object_path:binding.game_object_path??binding.game_object,component:binding.component,field_path:binding.field_path??binding.field}:undefined,actual_asset_path:binding?.actual_path,blocking_reason:status==='PASS'?undefined:!binding?'Required asset binding evidence is missing.':!bound?`Binding status is ${bindingStatus}.`:'Asset region similarity below threshold or unreadable.'}; });
       if (result.asset_regions.some(r=>r.status!=='PASS' && (item.asset_regions?.find(x=>x.required_asset_id===r.required_asset_id)?.required!==false))) result.status='FAIL';
     }
   }

@@ -107,6 +107,31 @@ The Tester owns the Visual QA commands for tasks that require them. The Planner 
 
 Successful comparisons write `report.json`, `report.md`, the annotated diff and the heatmap under `resources/tasks/TASK_ID/evidence/round-N/visual-qa/CASE_ID/`. Collection and integration require passing evidence for every required case in the reviewed round.
 
+## UI binding audit
+
+UI task contracts and asset usage manifests may declare `work_mode` as `NEW_UI` or `MODIFY_EXISTING_UI`. Existing UI changes may also declare `baseline_round`, `change_scope`, and a state binding matrix. The audit records the serialized field path, GameObject hierarchy path, component, GUID, fileID, resolved asset path and sprite sub-asset name.
+
+Build a field-level inventory from Unity YAML files:
+
+```bash
+kepler-loop asset-usage inventory --project PROJECT --output inventory.json
+```
+
+Create a modification baseline before editing:
+
+```bash
+kepler-loop asset-usage baseline --task TASK_ID --project PROJECT --file expectations.json --output resources/tasks/TASK_ID/evidence/round-003/baseline
+```
+
+Normalize a runtime binding capture and compare before and after binding graphs:
+
+```bash
+kepler-loop asset-usage snapshot --file runtime-capture.json --output runtime-bindings.json
+kepler-loop asset-usage diff --before baseline/asset-bindings.json --after asset-bindings.json --change-scope change-scope.json --work-mode MODIFY_EXISTING_UI --output binding-diff.json
+```
+
+Required assets with no field-level row are reported as `MISSING_BINDING` and the gate returns `BLOCKED`. Changes outside `change_scope` are reported as `UNEXPECTED_BINDING_CHANGE`.
+
 ### Report and evidence protocol pilot
 
 Enable the protocol when creating a new task with `kepler-loop controller --ticket ./ticket.md --ui --report-protocol`. Existing tasks keep their original contract. The pilot uses the manual adapter and a separate set of lease message schemas.

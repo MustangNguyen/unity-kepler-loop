@@ -70,6 +70,10 @@ export const requirementContractSchema = z.strictObject({
     name: nonempty, command: nonempty, timeout_seconds: positive,
   })),
   required_evidence: z.array(nonempty),
+  work_mode: z.enum(['NEW_UI', 'MODIFY_EXISTING_UI']).optional(),
+  baseline_round: positive.optional(),
+  change_scope: z.array(nonempty).optional(),
+  state_matrix: z.array(z.strictObject({ state: nonempty, target: nonempty.optional(), bindings: z.array(z.record(z.string(), z.unknown())) })).optional(),
   design_reference: designReferenceSchema,
   readiness: z.enum(['READY', 'BLOCKED', 'NEEDS_CLARIFICATION']),
 });
@@ -148,6 +152,23 @@ export const taskContractSchema = z.strictObject({
   design_reference: designReferenceSchema.optional(),
   visual_qa: visualQaSchema.optional(),
   visual_qa_cases: z.array(visualQaCaseSchema).optional(),
+  work_mode: z.enum(['NEW_UI', 'MODIFY_EXISTING_UI']).optional(),
+  baseline_round: positive.optional(),
+  change_scope: z.array(nonempty).optional(),
+  state_matrix: z.array(z.strictObject({
+    state: nonempty,
+    target: nonempty.optional(),
+    bindings: z.array(z.strictObject({
+      asset_id: nonempty,
+      field_path: nonempty,
+      expected_asset_id: nonempty.optional(),
+      expected_path: nonempty.optional(),
+      expected_guid: nonempty.optional(),
+      expected_file_id: nonempty.optional(),
+      material_path: nonempty.optional(),
+      tint: z.array(z.number()).length(4).optional(),
+    })),
+  })).optional(),
   resource_manifest: nonempty.optional(),
   scope: z.array(nonempty),
   out_of_scope: z.array(nonempty),
@@ -289,6 +310,8 @@ export type FigmaResourceManifest = z.infer<typeof figmaResourceManifestSchema>;
 
 export const assetUsageManifestSchema = z.strictObject({
   schema_version: z.literal(1), task_id: taskIdSchema, contract_sha256: sha256.optional(), figma_manifest_sha256: sha256.optional(),
+  work_mode: z.enum(['NEW_UI', 'MODIFY_EXISTING_UI']).optional(), baseline_round: positive.optional(), change_scope: z.array(nonempty).optional(),
+  states: z.array(z.strictObject({ state: nonempty, target: nonempty.optional(), bindings: z.array(z.record(z.string(), z.unknown())) })).optional(),
   assets: z.array(z.strictObject({
     asset_id: nonempty, figma_file_key: nonempty.nullable().optional(), figma_revision: nonempty.nullable().optional(), figma_node_id: nonempty.nullable().optional(),
     purpose: nonempty, usage_policy: z.enum(['IMPLEMENTATION_REQUIRED','IMPLEMENTATION_OPTIONAL','REFERENCE_ONLY','CONTENT_PLACEHOLDER','EXTERNAL_RUNTIME_ASSET','FORBIDDEN_RUNTIME']), required: z.boolean(),
@@ -328,6 +351,7 @@ export function mergeExecutionContract(requirement: RequirementContract, manifes
     acceptance_criteria: requirement.acceptance_criteria,
     validation_commands: requirement.validation_commands,
     required_evidence: requirement.required_evidence, assumptions: [], blocking_questions: [], readiness: 'READY',
+    work_mode: requirement.work_mode, baseline_round: requirement.baseline_round, change_scope: requirement.change_scope, state_matrix: requirement.state_matrix as TaskContract['state_matrix'],
   };
 }
 
