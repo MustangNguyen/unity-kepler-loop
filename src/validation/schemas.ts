@@ -39,6 +39,21 @@ export const designReferenceSchema = z.strictObject({
   figma_hints: designHintsSchema,
 });
 
+const visualQaCaseSchema = z.strictObject({
+  case_id: nonempty,
+  figma_file_key: nonempty,
+  figma_revision: nonempty,
+  figma_node_id: nonempty,
+  reference_image: nonempty,
+  implementation_image: nonempty,
+  viewport: z.strictObject({ width: positive, height: positive, scale: z.number().positive() }),
+  thresholds: z.strictObject({ max_difference: z.number().min(0).max(1), min_similarity: z.number().min(0).max(1) }),
+  required: z.boolean(),
+  unity_scene: nonempty.optional(),
+  capture_mode: nonempty.optional(),
+});
+const visualQaSchema = z.strictObject({ cases: z.array(visualQaCaseSchema) });
+
 export const requirementContractSchema = z.strictObject({
   task_id: taskIdSchema,
   title: nonempty,
@@ -105,6 +120,8 @@ export const taskContractSchema = z.strictObject({
     frames: z.array(z.strictObject({ name: nonempty, node_id: nonempty, viewport: nonempty.nullable() })),
   }),
   design_reference: designReferenceSchema.optional(),
+  visual_qa: visualQaSchema.optional(),
+  visual_qa_cases: z.array(visualQaCaseSchema).optional(),
   resource_manifest: nonempty.optional(),
   scope: z.array(nonempty),
   out_of_scope: z.array(nonempty),
