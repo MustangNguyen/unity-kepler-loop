@@ -14,6 +14,36 @@ export interface KeplerAdapter { createTask(input: CreateTaskInput): Promise<Kep
 
 const reportSchemaPath = fileURLToPath(new URL('../../schemas/agent-report.json', import.meta.url));
 
+function visualQaInstructions(role: string, command: string, taskId: string, round: number, resources: string) {
+ const qa = `${command} visual-qa`;
+ const task = `--task ${taskId}`;
+ const currentRound = `--round ${round}`;
+ const cases = resolve(resources, 'intake/visual-qa-cases.json');
+ const reports = `evidence/round-${String(round).padStart(3, '0')}/visual-qa`;
+ const byRole: Record<string, string[]> = {
+  planner: [
+   `Read the approved cases from the task contract or ${cases}.`,
+   `If neither defines cases, write the task's QA inputs to ${cases} as a JSON array. Each case needs case_id, figma_file_key, figma_revision, figma_node_id, reference_image, implementation_image, viewport { width, height, scale }, thresholds { max_difference, min_similarity }, and required. Use approved exports from the Figma resource manifest and agreed thresholds. Record how to reach each UI state in the plan. Surface missing inputs as BLOCKED.`,
+  ],
+  implementer: [
+   'Use the approved references and viewports from the plan for your self-check. Tell the Tester how to reproduce each affected UI state in your handoff.',
+  ],
+  tester: [
+   `Run ${qa} preflight ${task}. A missing planned implementation image is expected before capture. Use case_details and the plan to capture fresh screenshots of the current candidate under your own evidence directory. Run after acquiring the Unity lease when Unity is needed. Match each approved reference's viewport and UI state.`,
+   `For each required case run ${qa} compare ${task} ${currentRound} --case CASE_ID --implementation SCREENSHOT. Use an absolute screenshot path or one relative to the task resources. Use the case's approved reference. Inspect the JSON status, annotated diff and heatmap and attach ${reports}/CASE_ID/report.json and available artifacts to your report.`,
+   'Report FAIL for a failed comparison and BLOCKED for missing inputs or a tool error. Include the case ID and concrete differences or blocker. Submit PASS only after every required case passes.',
+  ],
+  reviewer: [
+   `After Tester completes, read each report.json under ${reports}. Inspect the screenshots and diffs against the approved design and link the evidence. Report FAIL for visual mismatches and BLOCKED for missing or unusable evidence.`,
+  ],
+  integrator: [
+   `Read the accepted Tester reports under evidence/round-${String(round - 1).padStart(3, '0')}/visual-qa before final verification. If integration changes the UI, report BLOCKED and request a new QA run for that candidate.`,
+  ],
+ };
+ const steps = byRole[role];
+ return steps ? ['Use the following Visual QA steps when design_reference.required is true in the task contract or, if absent there, in the requirement contract.', ...steps] : [];
+}
+
 export function agentPrompt(input: StartActionInput): string {
  const { taskId, round, agentId, role, workspace } = input;
  const resources = resolve(input.resourcesDir ?? 'resources');
@@ -42,6 +72,7 @@ export function agentPrompt(input: StartActionInput): string {
     ? ['Hard role boundary: do not open Unity, call Unity MCP, or create/change/delete any scene, prefab, asset, script, or other checkout file.']
     : []),
   'Never create, change or remove a worktree or branch, edit controller state or other agents’ reports, or claim PASS without evidence.',
+  ...visualQaInstructions(role, command, taskId, round, resources),
   ...(role === 'implementer' || role === 'integrator' ? ['Figma asset gate: before any asset download/import, run kepler-loop asset-resolve for the node. Reuse MATCH only. NOT_FOUND may import once, then index and record provenance. AMBIGUOUS or ERROR is BLOCKED. Never call an importer directly to bypass this gate.'] : []),
   ...(role === 'ba' ? [
     'BA gate: own clarification-log.json and requirement-contract.json. Close scope from the ticket, images and links. Preserve current behavior and data sources for existing popup merges unless the ticket says otherwise.',

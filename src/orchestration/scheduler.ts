@@ -83,7 +83,9 @@ export async function dispatch(db: DatabaseSync, adapter: KeplerAdapter, taskId:
   const recreate = stage && !existsSync(resolve(resourcesDir, 'manual', taskId, `round-${round}`, `kepler-dispatch-${stage}.json`));
   for (const run of runsFor(db, roundId)) {
     if (handoff && !handoff.launchable.includes(run.agent_id)) continue;
-    if (run.status !== 'QUEUED' && !(adapter instanceof ManualKeplerAdapter && recreate && ['PREPARED', 'RUNNING'].includes(run.status))) continue;
+    const refreshManualPrompt = adapter instanceof ManualKeplerAdapter &&
+      (run.status === 'PREPARED' || (recreate && run.status === 'RUNNING'));
+    if (run.status !== 'QUEUED' && !refreshManualPrompt) continue;
     const session = await adapter.startAction({
       taskId, round, agentId: run.agent_id, role: run.role, prompt: context
         ? [instruction ?? saved?.instruction, handoffInstruction(db, context, run)].filter(Boolean).join(' ')

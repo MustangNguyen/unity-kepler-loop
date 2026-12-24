@@ -88,7 +88,7 @@ function setup(t: TestContext, extraCheck = false, staged = true) {
     schema_version: 1, task_id: taskId, status: 'RESOLVED', mcp_server: 'figma', candidates: [],
     figma_files: [{ file_key: 'example', url: figmaUrl, revision: 'design-rev-1', access_verified: true }],
     frames: [{ name: 'Screen', node_id: '1:2', file_key: 'example', match_method: 'exact', confidence: 1 }],
-    nodes: [],
+    nodes: [], resources: [],
   });
   file('intake/task-contract.json', {
     task_id: taskId, title: 'Update screen', objective: 'Use the existing UI entry point',
@@ -160,6 +160,21 @@ function setup(t: TestContext, extraCheck = false, staged = true) {
   }
   return { checkout, resources, file, exec, reject, receipt, lock, unlock, report, handoff, actions, submitPlan, submitSelfCheck, submitVisualQa };
 }
+
+test('required Visual QA blocks when no cases are configured', t => {
+  const f = setup(t);
+  const path = 'intake/task-contract.json';
+  const contract = JSON.parse(readFileSync(join(f.resources, path), 'utf8'));
+  f.file(path, { ...contract, visual_qa: { cases: [] } });
+  const status = f.exec('visual-qa', 'status', '--task', taskId, '--round', '1');
+  assert.equal(status.status, 'BLOCKED');
+  assert.match(status.blocking_reason, /No required visual QA cases/);
+  f.file(path, { ...contract, design_reference: undefined, visual_qa: { cases: [] } });
+  f.file('intake/requirement-contract.json', { design_reference: { required: true } });
+  const legacy = f.exec('visual-qa', 'status', '--task', taskId, '--round', '1');
+  assert.equal(legacy.required, true);
+  assert.equal(legacy.status, 'BLOCKED');
+});
 
 test('controller leases require a recorded session and reject replay after release', t => {
   const f = setup(t);
@@ -234,6 +249,10 @@ test('a staged UI round withholds QA until the Implementer fixes a failed self-c
   const f = setup(t);
   const planned = f.exec('dispatch', taskId);
   assert.deepEqual(Object.keys(f.actions(planned.manifest)), [planner]);
+  const plannerPrompt = f.actions(planned.manifest)[planner].prompt;
+  assert.match(plannerPrompt, /intake\/raw-ticket\.md/);
+  assert.match(plannerPrompt, /intake\/figma-resource-manifest\.json/);
+  assert.match(plannerPrompt, /Map each requested UI state to the existing component/);
   f.reject('workspace-check', taskId, '--agent', implementer);
   f.reject('agent-lock', taskId, '--agent', tester);
   f.reject('agent-lock', taskId, '--agent', planner);
@@ -291,6 +310,9 @@ test('a staged UI round withholds QA until the Implementer fixes a failed self-c
   assert.equal(f.actions(qa.manifest)[tester].role, 'tester');
   assert.equal(f.actions(qa.manifest)[reviewer].role, 'reviewer');
   assert.match(f.actions(qa.manifest)[tester].prompt, /agent-002\.json/);
+  assert.ok(f.actions(qa.manifest)[tester].prompt.includes(`visual-qa compare --task ${taskId} --round 1 --case CASE_ID --implementation SCREENSHOT`));
+  assert.match(f.actions(qa.manifest)[reviewer].prompt, /read each report\.json under evidence\/round-001\/visual-qa/);
+  assert.doesNotMatch(f.actions(qa.manifest)[reviewer].prompt, /visual-qa (?:preflight|compare|batch|status)/);
   const recovered = f.exec('recover', taskId).tasks[0];
   assert.equal(recovered.current_round, 1);
   assert.equal(recovered.runs.find((run: { agent_id: string }) => run.agent_id === implementer).session_id, 'session-write');
@@ -299,6 +321,8 @@ test('a staged UI round withholds QA until the Implementer fixes a failed self-c
   const testerLock = f.lock(tester);
   f.report(tester, 'tester');
   f.submitVisualQa();
+  assert.equal(f.exec('visual-qa', 'status', '--task', taskId, '--round', '1').status, 'PASS');
+  assert.equal(f.exec('visual-qa', 'status', '--task', taskId, '--round', '2').status, 'BLOCKED');
   f.unlock(testerLock.token);
   const reviewerLock = f.lock(reviewer);
   f.report(reviewer, 'reviewer');

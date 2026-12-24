@@ -151,6 +151,9 @@ function requiredChecks(db: DatabaseSync, c: Context, plan: ImplementationPlan) 
 
 export function handoffInstruction(db: DatabaseSync, c: Context, run: { role: string; report_path: string }) {
   if (run.role === 'planner') return [
+    `Read the original ticket at ${resolve(c.resources, 'intake/raw-ticket.md')} for the initial UI context. Use the approved contract for scope and acceptance criteria.`,
+    `Read ${resolve(c.resources, 'intake/figma-resource-manifest.json')} for resolved frames, nodes and local resources. Open the approved reference files and link the relevant resource path, frame or node, and revision in each applicable implementation step.`,
+    'Inspect the existing checkout read-only. Trace the UI entry point through its scene or prefab and controllers or bindings. Map each requested UI state to the existing component, the files to update, and the actions that reproduce it. Record reusable assets and the behavior and data sources to preserve in the plan. Surface missing inputs that prevent a concrete plan as BLOCKED.',
     `Write the implementation plan at ${planPath(run.report_path)} using ${resolve(c.resources, 'workflow/implementation-plan.schema.json')}.`,
     `Set contract_sha256 to ${contractDigest(c.contract)}. Include the UI entry point, scope, steps, what to preserve, design references, asset notes and checks.`,
     'Cover each required acceptance criterion; explain any criterion left entirely to independent QA.',
@@ -162,7 +165,7 @@ export function handoffInstruction(db: DatabaseSync, c: Context, run: { role: st
     const checks = plan ? requiredChecks(db, c, implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path))) : [];
     return [
     links,
-    'Implement only the approved scope. Obtain a Unity lock before using the Unity Editor or Unity MCP.',
+    'Open the design references linked from the accepted plan before editing. Implement only the approved scope. Obtain a Unity lock before using the Unity Editor or Unity MCP.',
     `Run these required self_checks on the actual application flow: ${checks.map(check => check.id).join(', ')}. Fix in-scope failures in this session and rerun the affected checks.`,
     'Use the approved references and viewport for visual checks. Save your self-check captures and logs separately from official Visual QA output.',
     'Write the report with plan_sha256, self_checks and registered evidence before unlocking. Report FAIL or BLOCKED on an unmet check; on resubmission increment revision.',
