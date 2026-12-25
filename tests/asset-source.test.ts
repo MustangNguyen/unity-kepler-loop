@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fetchSources, prepareSources, sourcePreflight, verifySourceBindings } from '../src/resources/asset-source.js';
+import { diagnoseSourceBindings, effectiveTargetPaths, fetchSources, prepareSources, resolveSelectedSource, sourcePreflight, verifySourceBindings } from '../src/resources/asset-source.js';
+import { importAssetThroughGate, loadAssetIndex, indexPath, projectIdFor } from '../src/assets-resolver.js';
 import { resolveFigmaResources } from '../src/resources/figma-resolver.js';
 import type { TaskContract } from '../src/validation/schemas.js';
 
@@ -70,6 +71,39 @@ test('missing source, incorrect hash and copied full-screen reference block befo
   assert.equal(existsSync(join(f.context.resources, 'evidence')), false);
 });
 
+test('external QA image requires a hash-verified local copy and stays barred as a source', t => {
+  const f = fixture(t);
+  const external = join(f.context.resources, '../../../screen.png');
+  const local = join(f.intake, 'screen.png');
+  const check = () => sourcePreflight(f.context).report;
+  writeFileSync(external, png);
+  writeFileSync(local, png);
+  f.context.contract.design_reference!.figma_hints = { ...hints, reference_images: [external] };
+  f.set({ kind: 'png', status: 'DOWNLOADABLE', resource_id: 'export' });
+  assert.match(check().blocking_reasons[0], /outside Resources/);
+
+  const manifest = JSON.parse(readFileSync(f.manifest, 'utf8'));
+  manifest.references[0].sha256 = sha256;
+  const saveManifest = () => writeFileSync(f.manifest, JSON.stringify(manifest));
+  saveManifest();
+  assert.equal(check().status, 'READY');
+  writeFileSync(external, Buffer.concat([png, Buffer.from('different')]));
+  assert.match(check().blocking_reasons[0], /outside Resources/);
+  writeFileSync(external, png);
+  writeFileSync(local, Buffer.concat([png, Buffer.from('different')]));
+  assert.match(check().blocking_reasons[0], /outside Resources/);
+  writeFileSync(local, png);
+  manifest.assets[0].source = { kind: 'png', status: 'LOCAL', path: external, sha256 };
+  saveManifest();
+  assert.match(check().blocking_reasons[0], /reference image/);
+
+  const unrelated = join(f.context.resources, '../../../unrelated.png');
+  writeFileSync(unrelated, png);
+  manifest.assets[0].source = { kind: 'png', status: 'LOCAL', path: unrelated, sha256: '0'.repeat(64) };
+  saveManifest();
+  assert.match(check().blocking_reasons[0], /outside Resources/);
+});
+
 test('approved ID downloads before index and resolution, retaining provenance', async t => {
   const f = fixture(t);
   f.set({ kind: 'png', status: 'DOWNLOADABLE', resource_id: 'export', sha256: null });
@@ -108,6 +142,180 @@ test('missing Unity project blocks, then refreshed index detects matches and amb
   assert.equal(f.record().assets[0].resolution.status, 'MATCH');
   writeFileSync(join(f.assets, 'other.png'), png);
   assert.match(prepareSources(f.context)!, /AMBIGUOUS/);
+});
+
+test('task source selection reuses an exact candidate and rejects changed settings', t => {
+  const f = fixture(t);
+  f.set(f.source);
+  writeFileSync(join(f.intake, 'figma-assets/icon.png'), png);
+  writeFileSync(join(f.assets, 'icon.png'), png);
+  writeFileSync(join(f.assets, 'other.png'), png);
+  const guid = 'a'.repeat(32);
+  const meta = 'guid: ' + guid;
+  const metaPath = join(f.assets, 'icon.png.meta');
+  writeFileSync(metaPath, meta);
+  assert.match(prepareSources(f.context)!, /AMBIGUOUS/);
+  const config = join(f.intake, 'asset-source-selections.json');
+  const choice = { path: 'Assets/icon.png', source_sha256: sha256,
+    meta_sha256: createHash('sha256').update(meta).digest('hex'), reason: 'Existing Collection icon' };
+  writeFileSync(config, JSON.stringify({ icon: { ...choice, path: 'Assets/not-a-candidate.png' } }));
+  assert.throws(() => prepareSources(f.context), /not a verified byte-identical candidate/);
+  writeFileSync(config, JSON.stringify({ icon: choice }));
+  assert.equal(prepareSources(f.context), undefined);
+  assert.equal(f.record().assets[0].resolution.selected_asset.guid, guid);
+  assert.deepEqual(f.record().assets[0].resolution.selection, choice);
+  writeFileSync(join(f.assets, 'Book.prefab'), [
+    '%YAML 1.1', '--- !u!1 &1', 'GameObject:', '  m_Name: Book', '--- !u!114 &2', 'MonoBehaviour:',
+    '  m_GameObject: {fileID: 1}', '  m_Sprite: {fileID: 21300000, guid: ' + guid + ', type: 3}',
+  ].join('\n'));
+  assert.ok(verifySourceBindings(f.context, 1).includes('intake/asset-source-selections.json'));
+  assert.equal(f.record().assets[0].imported.action, 'REUSE');
+  writeFileSync(metaPath, meta + '\nchanged settings');
+  assert.throws(() => verifySourceBindings(f.context, 1), /not a verified byte-identical candidate/);
+});
+
+test('task import grants scope only to the prepared bytes and their own metadata', t => {
+  const f = fixture(t);
+  f.context.contract.repository.target_paths = ['Assets/Book.prefab'];
+  f.set(f.source);
+  const sourcePath = join(f.intake, 'figma-assets/icon.png');
+  writeFileSync(sourcePath, png);
+  assert.equal(prepareSources(f.context), undefined);
+  assert.deepEqual(effectiveTargetPaths(f.context.resources, f.context.contract), ['Assets/Book.prefab']);
+  const root = join(f.context.resources, '../../..');
+  const project = f.context.contract.repository.path;
+  const index = loadAssetIndex(indexPath(root, projectIdFor(project)));
+  const selected = resolveSelectedSource(f.context.resources, 'icon', sourcePath, index, project, {
+    taskId: 'task', node: asset.figma_node_id, fileKey: file.file_key, revision: file.revision,
+  });
+  assert.equal(selected.result.status, 'NOT_FOUND');
+  assert.equal(selected.import_path, 'Assets/Figma/icon.png');
+  const imported = importAssetThroughGate(sourcePath, project, index, {
+    importPath: selected.import_path, sourceSha256: selected.sourceSha256,
+    stateRoot: root, registryRoot: join(root, 'state/projects', index.project_id),
+    fileKey: file.file_key, revision: file.revision, figma_node_id: asset.figma_node_id,
+  });
+  assert.equal(imported.result.status, 'MATCH');
+  assert.equal(imported.imported_path, selected.import_path);
+  assert.ok(loadAssetIndex(indexPath(root, index.project_id)).assets.some(a => a.asset_path === selected.import_path));
+  assert.ok(existsSync(join(root, 'state/projects', index.project_id, 'figma/key/node-map.json')));
+  const guid = 'a'.repeat(32);
+  for (const folder of ['Figma']) {
+    writeFileSync(join(f.assets, folder + '.meta'), 'folderAsset: yes\n');
+  }
+  writeFileSync(join(project, imported.imported_path! + '.meta'), 'guid: ' + guid);
+  writeFileSync(join(f.assets, 'Figma/unrelated.png'), Buffer.from('unrelated'));
+  assert.deepEqual(effectiveTargetPaths(f.context.resources, f.context.contract), [
+    'Assets/Book.prefab', 'Assets/Figma.meta', 'Assets/Figma/icon.png', 'Assets/Figma/icon.png.meta',
+  ]);
+  writeFileSync(join(f.assets, 'Book.prefab'), [
+    '%YAML 1.1', '--- !u!1 &1', 'GameObject:', '  m_Name: Book', '--- !u!114 &2', 'MonoBehaviour:',
+    '  m_GameObject: {fileID: 1}', '  m_Sprite: {fileID: 21300000, guid: ' + guid + ', type: 3}',
+  ].join('\n'));
+  assert.ok(verifySourceBindings(f.context, 1).length);
+  assert.equal(f.record().assets[0].imported.action, 'IMPORT');
+  assert.equal(prepareSources(f.context), undefined);
+  assert.equal(f.record().assets[0].resolution.status, 'MATCH');
+  assert.equal(f.record().assets[0].import_path, 'Assets/Figma/icon.png');
+  assert.ok(effectiveTargetPaths(f.context.resources, f.context.contract).includes('Assets/Figma/icon.png.meta'));
+  writeFileSync(join(project, imported.imported_path!), Buffer.from('different'));
+  assert.deepEqual(effectiveTargetPaths(f.context.resources, f.context.contract), ['Assets/Book.prefab']);
+});
+
+test('byte-identical task sources share a verified prepared import across audit and reprepare', t => {
+  const f = fixture(t);
+  f.context.contract.repository.target_paths = ['Assets/Book.prefab'];
+  f.set(f.source);
+  writeFileSync(join(f.intake, 'figma-assets/icon.png'), png);
+  const alias = { ...asset, asset_id: 'alias', figma_node_id: '2:4' };
+  const aliasSource = { ...f.source, path: 'intake/figma-assets/alias.png' };
+  const manifest = JSON.parse(readFileSync(f.manifest, 'utf8'));
+  manifest.assets.push({ ...alias, purpose: 'implementation', source: aliasSource });
+  writeFileSync(f.manifest, JSON.stringify(manifest));
+  const aliasPath = join(f.context.resources, aliasSource.path);
+  writeFileSync(aliasPath, png);
+  assert.equal(prepareSources(f.context), undefined);
+
+  const root = join(f.context.resources, '../../..');
+  const project = f.context.contract.repository.path;
+  const idx = indexPath(root, projectIdFor(project));
+  const resolveAlias = () => resolveSelectedSource(f.context.resources, alias.asset_id, aliasPath,
+    loadAssetIndex(idx), project, { taskId: 'task', node: alias.figma_node_id, fileKey: file.file_key, revision: file.revision });
+  const imported = importAssetThroughGate(join(f.context.resources, f.source.path), project, loadAssetIndex(idx), {
+    importPath: 'Assets/Figma/icon.png', sourceSha256: sha256, stateRoot: root,
+  });
+  assert.equal(imported.result.status, 'MATCH');
+  assert.equal(resolveAlias().result.selected_asset?.path, imported.imported_path);
+  const guid = 'a'.repeat(32);
+  writeFileSync(join(project, imported.imported_path! + '.meta'), 'guid: ' + guid);
+  writeFileSync(join(f.assets, 'Book.prefab'), [
+    '%YAML 1.1', '--- !u!1 &1', 'GameObject:', '  m_Name: Book', '--- !u!114 &2', 'MonoBehaviour:',
+    '  m_GameObject: {fileID: 1}', '  m_Sprite: {fileID: 21300000, guid: ' + guid + ', type: 3}',
+  ].join('\n'));
+
+  const owner = f.record().assets.find((item: { asset_id: string }) => item.asset_id === asset.asset_id);
+  const scopeLog = join(f.context.resources, 'evidence/round-001/asset-sources',
+    'asset-resolve-' + createHash('sha256').update(owner.asset_id).digest('hex') + '.json');
+  const proof = readFileSync(scopeLog, 'utf8');
+  writeFileSync(scopeLog, JSON.stringify({ ...JSON.parse(proof), source_sha256: '0'.repeat(64) }));
+  assert.throws(resolveAlias, /asset resolution changed after preparation/);
+  writeFileSync(scopeLog, proof);
+
+  for (const reprepare of [false, true]) {
+    if (reprepare) assert.equal(prepareSources(f.context), undefined);
+    assert.equal(resolveAlias().result.selected_asset?.path, imported.imported_path);
+    assert.ok(verifySourceBindings(f.context, 1).length);
+    const [first, second] = f.record().assets;
+    assert.equal(first.imported.action, 'IMPORT');
+    assert.deepEqual(second.imported, { path: imported.imported_path, guid, action: 'REUSE' });
+    assert.ok(!effectiveTargetPaths(f.context.resources, f.context.contract).includes('Assets/Figma/alias.png'));
+  }
+});
+
+test('diagnostics report every usage without publishing audit evidence', t => {
+  const f = fixture(t);
+  f.set(f.source);
+  writeFileSync(join(f.intake, 'figma-assets/icon.png'), png);
+  const manifest = JSON.parse(readFileSync(f.manifest, 'utf8'));
+  manifest.assets[0].expected_usage.push(
+    { state: 'WRONG', prefab: 'Assets/Wrong.prefab', field_path: 'Book/Image.m_Sprite' },
+    { state: 'NO_TARGET', field_path: 'Book/Image.m_Sprite' },
+    { state: 'MISSING_FIELD', prefab: 'Assets/Book.prefab', field_path: 'm_Other' },
+  );
+  f.context.contract.design_reference!.assets = [{
+    ...asset, expected_usage: asset.expected_usage.map(usage => ({ ...usage, game_object_path: 'Design/Book' })),
+  }];
+  manifest.assets[0].expected_usage[0].game_object_path = 'Book';
+  const secondPath = 'intake/figma-assets/broken.png';
+  manifest.assets.push({ ...manifest.assets[0], asset_id: 'broken', figma_node_id: '2:4',
+    source: { ...f.source, path: secondPath }, expected_usage: asset.expected_usage });
+  writeFileSync(f.manifest, JSON.stringify(manifest));
+  writeFileSync(join(f.context.resources, secondPath), png);
+  assert.equal(prepareSources(f.context), undefined);
+  const provenance = readFileSync(join(f.intake, 'asset-source-provenance.json'), 'utf8');
+  const preflight = readFileSync(join(f.intake, 'asset-source-preflight.json'), 'utf8');
+  const guid = 'a'.repeat(32);
+  writeFileSync(join(f.assets, 'icon.png'), png);
+  writeFileSync(join(f.assets, 'icon.png.meta'), 'guid: ' + guid);
+  for (const [name, reference] of [['Book', guid], ['Wrong', 'b'.repeat(32)]]) {
+    writeFileSync(join(f.assets, name + '.prefab'), [
+      '%YAML 1.1', '--- !u!1 &1', 'GameObject:', '  m_Name: Book', '--- !u!114 &2', 'MonoBehaviour:',
+      '  m_GameObject: {fileID: 1}', '  m_Sprite: {fileID: 21300000, guid: ' + reference + ', type: 3}',
+    ].join('\n'));
+  }
+  writeFileSync(join(f.context.resources, secondPath), Buffer.from('changed source'));
+  const diagnostic = diagnoseSourceBindings(f.context, 1);
+  assert.deepEqual(diagnostic.counts, { total: 5, verified: 1, blocked: 1, unresolved: 3 });
+  assert.deepEqual(diagnostic.results.map(row => row.code ?? row.status),
+    ['VERIFIED_SERIALIZED', 'WRONG_GUID', 'MISSING_TARGET', 'MISSING_BINDING', 'SOURCE_PREFLIGHT']);
+  assert.equal(diagnostic.results[1].observed?.[0].guid, 'b'.repeat(32));
+  assert.equal(readFileSync(join(f.intake, 'asset-source-provenance.json'), 'utf8'), provenance);
+  assert.equal(readFileSync(join(f.intake, 'asset-source-preflight.json'), 'utf8'), preflight);
+  assert.equal(existsSync(join(f.context.resources, 'evidence/round-001/asset-bindings.json')), false);
+  const wrongRound = diagnoseSourceBindings(f.context, 2);
+  assert.deepEqual(wrongRound.counts, { total: 5, verified: 0, blocked: 5, unresolved: 0 });
+  assert.equal(wrongRound.results[0].code, 'AUDIT_CONTEXT');
+  assert.throws(() => verifySourceBindings(f.context, 1), /broken: .*SHA-256/);
 });
 
 test('import audit verifies actual Unity GUID and field binding', t => {

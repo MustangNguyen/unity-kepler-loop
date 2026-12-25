@@ -1,8 +1,10 @@
+import { z } from 'zod';
 import { parseUnityFiles } from '../assets/unity-yaml-parser.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, resolve } from 'node:path';
-import { buildAssetIndex, indexPath, projectIdFor, resolveAsset } from '../assets-resolver.js';
+import { buildAssetIndex, indexPath, projectIdFor, resolveAsset, type AssetIndex, type ResolveInput, type ResolveResult } from '../assets-resolver.js';
+import { gitRead } from '../workspace/discovery.js';
 import { resourceFile } from '../orchestration/verdict.js';
 import { assetUsageManifestSchema, figmaResourceManifestSchema, referenceFrames,
   type TaskContract, type ImplementationPlan, type FigmaResourceManifest, type sourceAssetSchema } from '../validation/schemas.js';
@@ -12,6 +14,16 @@ import type { FigmaCatalog } from './figma-resolver.js';
 type Context = { resources: string; contract: TaskContract; plan?: ImplementationPlan; round?: number };
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const manifestName = 'intake/figma-resource-manifest.json';
+const selectionName = 'intake/asset-source-selections.json';
+const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const selectionSchema = z.strictObject({
+  path: z.string().startsWith('Assets/').refine(path => !path.includes('\\') &&
+    path.split('/').every(part => part && part !== '.' && part !== '..')),
+  source_sha256: digestSchema,
+  meta_sha256: digestSchema,
+  reason: z.string().min(1),
+});
+const selectionsSchema = z.record(z.string(), selectionSchema);
 const provenanceName = 'intake/asset-source-provenance.json';
 const read = (path: string) => JSON.parse(readFileSync(path, 'utf8'));
 
@@ -321,14 +333,144 @@ function recordSources(context: Context, sources: Sources, persist = true) {
       figma_file_key: file.file_key, figma_revision: file.revision, figma_node_id: asset.figma_node_id,
       resource_id: source.resource_id ?? null, size: bytes!.length, content_type: type,
       fetched_at: prior?.fetched_at ?? new Date().toISOString(),
-      resolution: prior?.resolution, imported: prior?.imported,
+      resolution: prior?.resolution, imported: prior?.imported, import_path: undefined as string | undefined,
     };
   });
   const indexFile = indexPath(stateRoot, projectId);
-  const record = { task_id: contract.task_id, manifest_sha256: hash(readFileSync(resolve(resources, manifestName))),
+  const record = { task_id: contract.task_id, round: context.round ?? 1, new_import_folders: [] as string[], manifest_sha256: hash(readFileSync(resolve(resources, manifestName))),
     assets: rows, index: indexFile, index_sha256: '', evidence: [] as string[] };
   if (persist) save(evidence, record);
   return record;
+}
+
+function resolveSourceCandidate(resources: string, id: string, input: ResolveInput, index: AssetIndex, project: string) {
+  const result = resolveAsset(input, index, project);
+  const path = resolve(resources, selectionName);
+  const choices = existsSync(path) ? selectionsSchema.parse(read(resourceFile(resources, selectionName).physical)) : {};
+  const selection = Object.hasOwn(choices, id) ? choices[id] : undefined;
+  if (!selection) return { ...result, selection };
+  const candidate = result.candidates.find(item => item.path === selection.path && item.method === 'byte_sha256');
+  const invalid = id + ': configured selection is not a verified byte-identical candidate';
+  if (!candidate || hash(input.bytes) !== selection.source_sha256) throw new Error(invalid);
+  const bytes = readFileSync(resourceFile(project, selection.path).physical);
+  const meta = readFileSync(resourceFile(project, selection.path + '.meta').physical);
+  const guid = meta.toString('utf8').match(/^guid:\s*([a-f0-9]{32})/im)?.[1];
+  if (!guid || hash(bytes) !== selection.source_sha256 || hash(meta) !== selection.meta_sha256) throw new Error(invalid);
+  return { ...result, status: 'MATCH' as const, selected_asset: { path: candidate.path, guid }, selection };
+}
+
+function importPath(assetId: string, sourcePath: string) {
+  const name = /^[a-zA-Z0-9_-]+$/.test(assetId) ? assetId : hash(Buffer.from(assetId));
+  const ext = extname(sourcePath).toLowerCase();
+  if (!/^\.[a-z0-9]+$/.test(ext)) throw new Error('Invalid import file extension');
+  return 'Assets/Figma/' + name + ext;
+}
+
+function preparedImport(resources: string, record: ReturnType<typeof recordSources>, row: ReturnType<typeof recordSources>['assets'][number]) {
+  if ((row.resolution?.status !== 'NOT_FOUND' &&
+      (row.resolution?.status !== 'MATCH' || row.resolution.selected_asset?.path !== row.import_path)) || !row.import_path ||
+      row.import_path !== importPath(row.asset_id, row.source_path)) return;
+  const folder = 'evidence/round-' + String(record.round).padStart(3, '0') + '/asset-sources';
+  const log = folder + '/asset-resolve-' + hash(Buffer.from(row.asset_id)) + '.json';
+  const proof = read(resourceFile(resources, log).physical);
+  if (!record.index_sha256 || proof.index_sha256 !== record.index_sha256 ||
+      proof.source_sha256 !== row.source_sha256 || proof.import_path !== row.import_path ||
+      JSON.stringify(proof.result) !== JSON.stringify(row.resolution)) return;
+  return row.import_path;
+}
+
+function verifiedSharedImport(resources: string, record: ReturnType<typeof recordSources>,
+  row: ReturnType<typeof recordSources>['assets'][number], result: ResolveResult, project: string) {
+  const path = result.selected_asset?.path;
+  if (row.resolution?.status !== 'NOT_FOUND' || result.status !== 'MATCH' || !path ||
+      !result.candidates.some(candidate => candidate.path === path && candidate.method === 'byte_sha256')) return false;
+  const owner = record.assets.find(asset => asset.asset_id !== row.asset_id &&
+    asset.source_sha256 === row.source_sha256 && asset.import_path === path);
+  return !!owner && preparedImport(resources, record, owner) === path &&
+    hash(readFileSync(resourceFile(project, path).physical)) === row.source_sha256;
+}
+
+function existingPath(project: string, path: string, directory = false) {
+  const full = resolve(project, path);
+  try {
+    const stat = lstatSync(full);
+    return (directory ? stat.isDirectory() : stat.isFile()) &&
+      realpathSync(full) === resolve(realpathSync(project), path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return false;
+  }
+}
+
+export function effectiveTargetPaths(resources: string, contract: TaskContract) {
+  const base = contract.repository.target_paths;
+  const path = resolve(resources, provenanceName);
+  if (!existsSync(path)) return base;
+  const record: ReturnType<typeof recordSources> = read(resourceFile(resources, provenanceName).physical);
+  const manifestPath = resolve(resources, manifestName);
+  if (record.task_id !== contract.task_id || !existsSync(manifestPath) ||
+      record.manifest_sha256 !== hash(readFileSync(resourceFile(resources, manifestName).physical))) return base;
+  const manifest = figmaResourceManifestSchema.parse(read(manifestPath));
+  if (manifest.task_id !== contract.task_id || manifest.status !== 'RESOLVED' || manifest.schema_version !== 2) return base;
+  const project = contract.repository.path;
+  const imports = new Set<string>();
+  for (const row of record.assets) {
+    if (!row.import_path || row.import_path !== importPath(row.asset_id, row.source_path) ||
+        !existingPath(project, row.import_path)) continue;
+    const target = preparedImport(resources, record, row);
+    const asset = manifest.assets.find(item => item.asset_id === row.asset_id);
+    if (!target || !asset || asset.source.status !== 'LOCAL' || asset.source.path !== row.source_path ||
+        asset.source.sha256 !== row.source_sha256 || asset.figma_node_id !== row.figma_node_id ||
+        hash(readFileSync(resourceFile(project, target).physical)) !== row.source_sha256) continue;
+    imports.add(target);
+    if (existingPath(project, target + '.meta')) imports.add(target + '.meta');
+  }
+  if (imports.size) {
+    const folder = 'Assets/Figma';
+    if (record.new_import_folders?.includes(folder) && existingPath(project, folder, true) && existingPath(project, folder + '.meta') &&
+        /^folderAsset: yes\r?$/m.test(readFileSync(resolve(project, folder + '.meta'), 'utf8'))) {
+      imports.add(folder + '.meta');
+    }
+  }
+  return [...base, ...[...imports].sort()];
+}
+
+export function resolveSelectedSource(resources: string, id: string, file: string, index: AssetIndex, project: string,
+  provenance: { taskId: string; node?: string; fileKey?: string; revision?: string }) {
+  const manifest = figmaResourceManifestSchema.parse(read(resourceFile(resources, manifestName).physical));
+  const assets = manifest.schema_version === 2 ? manifest.assets.filter(asset => asset.asset_id === id) : [];
+  const asset = assets[0];
+  const approvedFile = asset && manifest.figma_files.find(item => item.file_key === provenance.fileKey &&
+    (!asset.file_key || asset.file_key === item.file_key) && item.revision === provenance.revision);
+  if (assets.length !== 1 || !approvedFile || approvedFile.access_verified === false ||
+      manifest.task_id !== provenance.taskId || manifest.status !== 'RESOLVED' || asset.source.status !== 'LOCAL' ||
+      asset.figma_node_id !== provenance.node || !asset.source.path) {
+    throw new Error(id + ': selection requires approved source provenance');
+  }
+  const physical = resourceFile(resources, asset.source.path).physical;
+  if (realpathSync(file) !== physical) throw new Error(id + ': file does not match the approved source path');
+  const bytes = readFileSync(physical);
+  if (hash(bytes) !== asset.source.sha256) throw new Error(id + ': approved source changed');
+  const result = resolveSourceCandidate(resources, id, { bytes, fileName: physical, figma_node_id: asset.figma_node_id }, index, project);
+  const record: ReturnType<typeof recordSources> = read(resourceFile(resources, provenanceName).physical);
+  if (record.task_id !== provenance.taskId ||
+      record.manifest_sha256 !== hash(readFileSync(resourceFile(resources, manifestName).physical))) {
+    throw new Error(id + ': source provenance is stale; prepare sources before implementation');
+  }
+  const row = record.assets.find(item => item.asset_id === id);
+  if (!row || row.source_path !== asset.source.path || row.source_sha256 !== asset.source.sha256 ||
+      row.figma_node_id !== asset.figma_node_id || row.figma_file_key !== provenance.fileKey ||
+      row.figma_revision !== provenance.revision) throw new Error(id + ': prepared source does not match');
+  const import_path = preparedImport(resources, record, row);
+  if (result.status === 'NOT_FOUND' && !import_path) throw new Error(id + ': no prepared import destination');
+  if (result.status === 'MATCH' && result.selected_asset?.path !== (import_path ?? row.resolution?.selected_asset?.path) &&
+      !verifiedSharedImport(resources, record, row, result, project)) {
+    throw new Error(id + ': asset resolution changed after preparation');
+  }
+  if (JSON.stringify(result.selection) !== JSON.stringify(row.resolution?.selection)) {
+    throw new Error(id + ': task selection changed after preparation');
+  }
+  return { result, import_path, sourceSha256: row.source_sha256 };
 }
 
 export function prepareSources(context: Context) {
@@ -336,8 +478,8 @@ export function prepareSources(context: Context) {
   const { report, sources } = sourcePreflight(context);
   if (report.status === 'BLOCKED') return report.blocking_reasons.join(' ');
   if (!sources.length) return;
-  const record = recordSources(context, sources);
   if (sources.some(item => !item.bytes)) return 'Run source-preflight to fetch approved resources before handoff.';
+  const record = recordSources(context, sources, false);
   const { assets: rows, index: indexFile } = record;
   const project = contract.repository.path;
   const projectId = projectIdFor(project);
@@ -351,23 +493,241 @@ export function prepareSources(context: Context) {
   writeFileSync(resolve(resources, snapshot), readFileSync(indexFile));
   record.evidence.push(manifestName, 'intake/asset-source-preflight.json', provenanceName, snapshot);
   const reasons = [];
+  const destinations = new Set<string>();
+  if (existsSync(resolve(resources, selectionName))) record.evidence.push(selectionName);
   for (const row of rows) {
     const file = resourceFile(resources, row.source_path).physical;
     const bytes = readFileSync(file);
     if (hash(bytes) !== row.source_sha256) throw new Error('Source changed before asset-resolve');
-    const result = resolveAsset({ bytes, fileName: file, figma_node_id: row.figma_node_id }, index, project);
+    const result = resolveSourceCandidate(resources, row.asset_id, { bytes, fileName: file, figma_node_id: row.figma_node_id }, index, project);
     row.resolution = result;
+    const destination = importPath(row.asset_id, row.source_path);
+    const verifiedLegacy = result.status === 'MATCH' && result.selected_asset?.path === destination &&
+      result.candidates.some(item => item.path === destination && item.method === 'byte_sha256') &&
+      hash(readFileSync(resourceFile(project, destination).physical)) === row.source_sha256;
+    if (result.status === 'NOT_FOUND' || verifiedLegacy) {
+      if (destinations.has(destination) || (!verifiedLegacy && (existsSync(resolve(project, destination)) ||
+          existsSync(resolve(project, destination + '.meta'))))) {
+        reasons.push(row.asset_id + ': import destination already exists');
+      } else {
+        destinations.add(destination);
+        row.import_path = destination;
+      }
+    }
     if (result.status === 'AMBIGUOUS' || result.status === 'ERROR') reasons.push(row.asset_id + ': ' + result.status);
     const log = folder + '/asset-resolve-' + hash(Buffer.from(row.asset_id)) + '.json';
     record.evidence.push(row.source_path, log);
     save(resolve(resources, log), {
       command: ['asset-resolve', '--project', project, '--file', file, '--node', row.figma_node_id,
+        '--task', contract.task_id, '--asset-id', row.asset_id,
         '--file-key', row.figma_file_key, '--revision', row.figma_revision],
-      source_sha256: row.source_sha256, index_sha256: record.index_sha256, result,
+      source_sha256: row.source_sha256, index_sha256: record.index_sha256, import_path: row.import_path, result,
     });
+  }
+  if (destinations.size) {
+    const folderMeta = 'Assets/Figma.meta';
+    if (!existsSync(resolve(project, folderMeta)) ||
+        (existsSync(resolve(project, '.git')) && !gitRead(project, 'ls-files', '--', folderMeta).trim())) {
+      record.new_import_folders.push('Assets/Figma');
+    }
   }
   save(resolve(resources, provenanceName), record);
   return reasons.join(' ') || undefined;
+}
+
+type ExpectedUsage = Sources[number]['asset']['expected_usage'][number];
+
+function bindingAuditContext({ resources, contract }: Context, round: number, persist: boolean) {
+  const path = resolve(resources, provenanceName);
+  const record = read(resourceFile(resources, provenanceName).physical) as ReturnType<typeof recordSources>;
+  if (record.task_id !== contract.task_id || record.manifest_sha256 !== hash(readFileSync(resourceFile(resources, manifestName).physical))) {
+    throw new Error('Figma manifest changed after handoff');
+  }
+  const snapshot = 'evidence/round-' + String(round).padStart(3, '0') + '/asset-sources/asset-index.json';
+  if ((record.round !== undefined && record.round !== round) ||
+      hash(readFileSync(resourceFile(resources, snapshot).physical)) !== record.index_sha256) {
+    throw new Error('Unity asset index evidence changed after handoff or provenance belongs to another round');
+  }
+  const project = contract.repository.path;
+  const index = buildAssetIndex(project, projectIdFor(project), resolve(resources, '../../..'), persist);
+  return { resources, snapshot, project, index, record, path };
+}
+
+function resolveBindingSource(audit: ReturnType<typeof bindingAuditContext>, source: Sources[number]) {
+  const { asset, bytes } = source;
+  const { resources, project, record, snapshot, index } = audit;
+  const row = record.assets.find(item => item.asset_id === asset.asset_id);
+  if (!row || !bytes || row.source_sha256 !== hash(bytes) || !['MATCH','NOT_FOUND'].includes(row.resolution?.status)) {
+    throw new Error('Missing source resolution for ' + asset.asset_id);
+  }
+  const log = dirname(snapshot) + '/asset-resolve-' + hash(Buffer.from(row.asset_id)) + '.json';
+  const resolution = read(resourceFile(resources, log).physical);
+  if (resolution.index_sha256 !== record.index_sha256 || resolution.source_sha256 !== row.source_sha256 || resolution.import_path !== row.import_path ||
+      JSON.stringify(resolution.result) !== JSON.stringify(row.resolution)) {
+    throw new Error('Asset resolution evidence changed for ' + row.asset_id);
+  }
+  const result = resolveSourceCandidate(resources, row.asset_id, {
+    bytes, fileName: row.source_path, figma_node_id: row.figma_node_id,
+  }, index, project);
+  if (JSON.stringify(result.selection) !== JSON.stringify(row.resolution.selection)) {
+    throw new Error('Asset selection changed after handoff for ' + row.asset_id);
+  }
+  const actual = result.selected_asset?.path;
+  if (!actual || (row.resolution.status === 'MATCH' && row.resolution.selected_asset?.path !== actual)) {
+    throw new Error('Unity asset mismatch for ' + asset.asset_id + ' (' + result.status + ')');
+  }
+  const sharedImport = verifiedSharedImport(resources, record, row, result, project);
+  if (row.resolution.status === 'NOT_FOUND' && actual.startsWith('Assets/Figma/') &&
+      actual !== preparedImport(resources, record, row) && !sharedImport) {
+    throw new Error('Unexpected import path for ' + asset.asset_id);
+  }
+  const guid = readFileSync(resolve(project, actual + '.meta'), 'utf8').match(/^guid:\s*([a-f0-9]{32})/im)?.[1];
+  if (!guid) throw new Error('Missing Unity GUID for ' + actual);
+  const imported = !sharedImport && (row.import_path === actual || row.resolution.status !== 'MATCH');
+  row.imported = { path: actual, guid, action: imported ? 'IMPORT' : 'REUSE' };
+  return { actual, guid };
+}
+
+function bindingTarget(contract: TaskContract, usage: ExpectedUsage) {
+  return usage.prefab ?? usage.scene ?? contract.state_matrix?.find(state => state.state === usage.state)?.target;
+}
+
+function bindingResult(contract: TaskContract, assetId: string, usage: ExpectedUsage, source: { actual: string; guid: string }) {
+  const target = bindingTarget(contract, usage);
+  if (!target?.startsWith('Assets/') || target.includes('\\') || target.split('/').includes('..')) {
+    return { ok: false as const, code: 'MISSING_TARGET', target, reason: 'Missing binding target for ' + assetId };
+  }
+  const project = contract.repository.path;
+  try { resourceFile(project, target); }
+  catch {
+    return { ok: false as const, code: 'TARGET_UNAVAILABLE', target, reason: 'Binding target is missing or outside the checkout: ' + target };
+  }
+  const parsed = parseUnityFiles(project, [target]);
+  if (parsed.diagnostics.length) {
+    return { ok: false as const, code: 'INVALID_TARGET', target, reason: parsed.diagnostics.join(' ') };
+  }
+  const fields = parsed.references.filter(item => {
+    const component = item.field === 'm_Sprite' ? 'Image' : item.component_type?.split('.').at(-1);
+    const field = item.field_path?.replace(/^MonoBehaviour\./, '');
+    const fullPath = item.game_object_path + '/' + component + '.' + field;
+    return (!usage.game_object_path || usage.game_object_path === item.game_object_path) &&
+      (!usage.component || usage.component === item.component_type || usage.component === component) &&
+      (usage.field_path === fullPath || usage.field_path === item.field_path || usage.field_path === field);
+  });
+  const ref = fields.find(item => item.guid === source.guid && item.asset_path === source.actual);
+  if (!ref) {
+    const code = !fields.length ? 'MISSING_BINDING' : fields.some(item => item.guid === source.guid)
+      ? 'WRONG_ASSET_PATH' : 'WRONG_GUID';
+    const reason = code === 'MISSING_BINDING' ? 'Missing binding for ' + assetId + ' at ' + usage.field_path
+      : code === 'WRONG_GUID' ? 'Serialized field contains a different GUID' : 'Serialized GUID resolves to a different or unavailable asset path';
+    return { ok: false as const, code, target, reason, expected_guid: source.guid, expected_path: source.actual,
+      observed: fields.map(item => ({ guid: item.guid, file_id: item.file_id, path: item.asset_path, game_object_path: item.game_object_path })) };
+  }
+  return { ok: true as const, binding: { ...ref, asset_id: assetId, state: usage.state, actual_path: source.actual,
+    actual_guid: source.guid, status: 'USED', evidence_path: target } };
+}
+
+type BindingDiagnostic = {
+  asset_id: string;
+  state: string | null;
+  field_path: string | null;
+  status: 'VERIFIED_SERIALIZED' | 'BLOCKED' | 'UNRESOLVED';
+  target?: string;
+  game_object_path?: string;
+  component?: string;
+  code?: string;
+  reason?: string;
+  evidence?: Extract<ReturnType<typeof bindingResult>, { ok: true }>['binding'];
+  expected_guid?: string;
+  expected_path?: string;
+  observed?: { guid?: string; file_id?: string; path?: string; game_object_path?: string }[];
+};
+
+export function diagnoseSourceBindings(context: Context, round: number, errors: string[] = []) {
+  const { resources, contract } = context;
+  const { report, sources } = sourcePreflight(context, false);
+  const ids = new Set(report.assets.map(asset => asset.asset_id));
+  const usages = new Map<string, ExpectedUsage[]>();
+  const addUsage = (id: string, usage: ExpectedUsage) => {
+    const list = usages.get(id) ?? [];
+    // Preflight joins approved usages by state and field; the manifest carries the mapped Unity hierarchy.
+    if (!list.some(item => item.state === usage.state && item.field_path === usage.field_path &&
+        (!usage.prefab || !item.prefab || usage.prefab === item.prefab) &&
+        (!usage.scene || !item.scene || usage.scene === item.scene))) list.push(usage);
+    usages.set(id, list);
+  };
+  const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+  const global = [...errors];
+  try {
+    const { required } = requirements(context);
+    for (const id of required) ids.add(id);
+  } catch (error) { global.push(errorMessage(error)); }
+  try {
+    const manifest = figmaResourceManifestSchema.parse(read(resourceFile(resources, manifestName).physical));
+    if (manifest.schema_version === 2) {
+      for (const asset of manifest.assets) if (asset.required !== false) ids.add(asset.asset_id);
+      for (const asset of manifest.assets) {
+        if (ids.has(asset.asset_id)) {
+          const list = usages.get(asset.asset_id) ?? [];
+          usages.set(asset.asset_id, [...list, ...asset.expected_usage]);
+        }
+      }
+    }
+    for (const item of manifest.resources) if (item.usage_policy === 'IMPLEMENTATION_REQUIRED') ids.add(item.id);
+  } catch (error) { global.push(errorMessage(error)); }
+  for (const asset of contract.design_reference?.assets ?? []) {
+    if (asset.required !== false) ids.add(asset.asset_id);
+    if (ids.has(asset.asset_id)) for (const usage of asset.expected_usage) addUsage(asset.asset_id, usage);
+  }
+  for (const state of contract.state_matrix ?? []) {
+    for (const binding of state.bindings) {
+      if (ids.has(binding.asset_id)) addUsage(binding.asset_id, { state: state.state, field_path: binding.field_path, prefab: state.target });
+    }
+  }
+  global.push(...report.blocking_reasons.filter(reason => ![...ids].some(id => reason.startsWith(id + ': '))));
+  let audit: ReturnType<typeof bindingAuditContext> | undefined;
+  if (sources.length && !global.length) {
+    try { audit = bindingAuditContext(context, round, false); }
+    catch (error) { global.push(errorMessage(error)); }
+  }
+  const results = [...ids].flatMap<BindingDiagnostic>(id => {
+    const source = sources.find(entry => entry.asset.asset_id === id);
+    const checks = usages.get(id) ?? [];
+    const sourceReason = report.blocking_reasons.find(reason => reason.startsWith(id + ': '));
+    let resolved: ReturnType<typeof resolveBindingSource> | undefined;
+    let resolutionError: string | undefined;
+    if (audit && source) {
+      try { resolved = resolveBindingSource(audit, source); }
+      catch (error) { resolutionError = errorMessage(error); }
+    }
+    const blocked = (code: string, reason: string) => ({ status: 'BLOCKED' as const, code, reason });
+    if (!checks.length) return [{ asset_id: id, state: null, field_path: null,
+      ...blocked('MISSING_USAGE_MAPPING', sourceReason ?? 'No expected state/field usage is declared for this asset') }];
+    return checks.map(usage => {
+      const row = { asset_id: id, state: usage.state, field_path: usage.field_path,
+        game_object_path: usage.game_object_path, component: usage.component,
+        target: bindingTarget(contract, usage) };
+      if (sourceReason) return { ...row, ...blocked('SOURCE_PREFLIGHT', sourceReason) };
+      if (global.length) return { ...row, ...blocked('AUDIT_CONTEXT', global.join(' ')) };
+      if (!source) return { ...row, ...blocked('MISSING_SOURCE', 'No verified implementation source for ' + id) };
+      if (!resolved) return { ...row, ...blocked('SOURCE_RESOLUTION', resolutionError ?? 'Missing source resolution for ' + id) };
+      try {
+        const result = bindingResult(contract, id, usage, resolved);
+        if (result.ok) return { ...row, status: 'VERIFIED_SERIALIZED' as const, evidence: result.binding };
+        const { ok: _ok, ...failure } = result;
+        return { ...row, ...failure, status: 'UNRESOLVED' as const };
+      } catch (error) {
+        return { ...row, ...blocked('TARGET_READ_ERROR', errorMessage(error)) };
+      }
+    });
+  });
+  const counts = { total: results.length, verified: 0, blocked: 0, unresolved: 0 };
+  for (const result of results) {
+    if (result.status === 'VERIFIED_SERIALIZED') counts.verified++;
+    else if (result.status === 'BLOCKED') counts.blocked++;
+    else counts.unresolved++;
+  }
+  return { task_id: contract.task_id, round, mode: 'diagnostic', counts, errors: [...new Set(global)], results };
 }
 
 export function verifySourceBindings(context: Context, round: number, evidence?: { path: string }[]) {
@@ -379,53 +739,15 @@ export function verifySourceBindings(context: Context, round: number, evidence?:
     if (existsSync(resolve(resources, snapshot))) throw new Error('Approved sources were removed after handoff');
     return [];
   }
-  const path = resolve(resources, provenanceName);
-  const record = read(path) as ReturnType<typeof recordSources>;
-  if (record.manifest_sha256 !== hash(readFileSync(resolve(resources, manifestName)))) {
-    throw new Error('Figma manifest changed after handoff');
-  }
-  const snapshot = 'evidence/round-' + String(round).padStart(3, '0') + '/asset-sources/asset-index.json';
-  if (hash(readFileSync(resourceFile(resources, snapshot).physical)) !== record.index_sha256) {
-    throw new Error('Unity asset index evidence changed after handoff');
-  }
-  const project = contract.repository.path;
-  const index = buildAssetIndex(project, projectIdFor(project), resolve(resources, '../../..'));
+  const auditContext = bindingAuditContext(context, round, true);
+  const { record, index, path } = auditContext;
   const bindings = [];
-  for (const { asset, bytes } of sources) {
-    const row = record.assets.find(item => item.asset_id === asset.asset_id);
-    if (!row || !bytes || row.source_sha256 !== hash(bytes) || !['MATCH','NOT_FOUND'].includes(row.resolution?.status)) {
-      throw new Error('Missing source resolution for ' + asset.asset_id);
-    }
-    const log = dirname(snapshot) + '/asset-resolve-' + hash(Buffer.from(row.asset_id)) + '.json';
-    const resolution = read(resourceFile(resources, log).physical);
-    if (resolution.index_sha256 !== record.index_sha256 || resolution.source_sha256 !== row.source_sha256 ||
-        JSON.stringify(resolution.result) !== JSON.stringify(row.resolution)) {
-      throw new Error('Asset resolution evidence changed for ' + row.asset_id);
-    }
-    const result = resolveAsset({ bytes, fileName: row.source_path, figma_node_id: row.figma_node_id }, index, project);
-    const actual = result.selected_asset?.path;
-    if (!actual || (row.resolution.status === 'MATCH' && row.resolution.selected_asset?.path !== actual)) {
-      throw new Error('Unity asset mismatch for ' + asset.asset_id);
-    }
-    const guid = readFileSync(resolve(project, actual + '.meta'), 'utf8').match(/^guid:\s*([a-f0-9]{32})/im)?.[1];
-    if (!guid) throw new Error('Missing Unity GUID for ' + actual);
-    row.imported = { path: actual, guid, action: row.resolution.status === 'MATCH' ? 'REUSE' : 'IMPORT' };
-    for (const usage of asset.expected_usage) {
-      const target = usage.prefab ?? usage.scene ?? contract.state_matrix?.find(s => s.state === usage.state)?.target;
-      if (!target?.startsWith('Assets/') || target.split('/').includes('..')) throw new Error('Missing binding target for ' + asset.asset_id);
-      const parsed = parseUnityFiles(project, [target]);
-      const ref = parsed.references.find(item => {
-        const component = item.field === 'm_Sprite' ? 'Image' : item.component_type?.split('.').at(-1);
-        const field = item.field_path?.replace(/^MonoBehaviour\./, '');
-        const fullPath = item.game_object_path + '/' + component + '.' + field;
-        return item.guid === guid && item.asset_path === actual &&
-          (!usage.game_object_path || usage.game_object_path === item.game_object_path) &&
-          (!usage.component || usage.component === item.component_type || usage.component === component) &&
-          (usage.field_path === fullPath || usage.field_path === item.field_path || usage.field_path === field);
-      });
-      if (!ref || parsed.diagnostics.length) throw new Error('Missing binding for ' + asset.asset_id + ' at ' + usage.field_path);
-      bindings.push({ ...ref, asset_id: asset.asset_id, state: usage.state, actual_path: actual,
-        actual_guid: guid, status: 'USED', evidence_path: target });
+  for (const source of sources) {
+    const resolved = resolveBindingSource(auditContext, source);
+    for (const usage of source.asset.expected_usage) {
+      const result = bindingResult(contract, source.asset.asset_id, usage, resolved);
+      if (!result.ok) throw new Error(result.reason);
+      bindings.push(result.binding);
     }
   }
   const bindingPath = 'evidence/round-' + String(round).padStart(3, '0') + '/asset-bindings.json';
