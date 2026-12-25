@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import type { AgentReport } from '../src/validation/schemas.js';
 
 interface Run { agent_id: string; report_path: string; role: AgentReport['role'] }
-interface Batch { round: number; runs: Run[] }
+interface Batch { round: number; runs: Run[]; launchable: string[] }
 
 function setup(t: TestContext) {
   const temp = mkdtempSync(join(tmpdir(), 'kepler-loop-full-'));
@@ -37,10 +37,24 @@ function setup(t: TestContext) {
   }));
   assert.equal(exec('validate-task', 'smoke').readiness, 'READY');
 
-  function confirm(batch: Batch) {
+  function confirm(batch: Batch, launchable = batch.launchable) {
     writeFileSync(join(resources, `session-receipt-round-${batch.round}.json`), JSON.stringify(
-      Object.fromEntries(batch.runs.map(run => [run.agent_id, `test-session-${batch.round}-${run.agent_id}`]))));
+      Object.fromEntries(launchable.map(agent => [agent, `test-session-${batch.round}-${agent}`]))));
     exec('record-sessions', 'smoke', '--round', String(batch.round));
+  }
+
+  function execute(batch: Batch, result = (_run: Run): Partial<AgentReport> => ({})) {
+    let pending = batch.launchable;
+    for (let completed = 0; completed < batch.runs.length; completed++) {
+      assert.equal(pending.length, 1);
+      const run = batch.runs.find(item => item.agent_id === pending[0])!;
+      confirm(batch, pending);
+      const lock = exec('agent-lock', 'smoke', '--round', String(batch.round), '--agent', run.agent_id);
+      report(batch, run, result(run));
+      exec('agent-unlock', 'smoke', '--token', lock.token);
+      pending = exec('handoff-check', 'smoke', '--round', String(batch.round)).launchable;
+    }
+    assert.deepEqual(pending, []);
   }
 
   function report(batch: Batch, run: Run, extra: Partial<AgentReport> = {}) {
@@ -83,14 +97,13 @@ function setup(t: TestContext) {
     return proof;
   }
 
-  return { exec, fail, checkout, resources, confirm, report, startIntegration, signOff };
+  return { exec, fail, checkout, resources, execute, startIntegration, signOff };
 }
 
 test('passing batch reaches DONE only after integration report, final validation and manifest', t => {
   const f = setup(t);
   const batch: Batch = f.exec('dispatch', 'smoke');
-  f.confirm(batch);
-  for (const run of batch.runs) f.report(batch, run);
+  f.execute(batch);
   assert.equal(f.exec('collect', 'smoke').verdict.status, 'PASS');
   const integrator = f.startIntegration();
   f.signOff(integrator);
@@ -104,8 +117,7 @@ test('passing batch reaches DONE only after integration report, final validation
 test('failed review repairs affected roles, resumes across CLI processes, and can reach DONE', t => {
   const f = setup(t);
   const batch: Batch = f.exec('dispatch', 'smoke');
-  f.confirm(batch);
-  for (const run of batch.runs) f.report(batch, run, run.role === 'reviewer' ? {
+  f.execute(batch, run => run.role === 'reviewer' ? {
     findings: [{ id: 'F-1', severity: 'high', category: 'code', file: 'README.md', line: 1, message: 'Issue', suggested_action: 'Fix' }],
   } : {});
   assert.equal(f.exec('collect', 'smoke').verdict.status, 'FAIL');
@@ -115,18 +127,14 @@ test('failed review repairs affected roles, resumes across CLI processes, and ca
   const receipt = join(f.resources, `session-receipt-round-${repair.round}.json`);
   const oldSession = `test-session-${batch.round}-${batch.runs[0].agent_id}`;
   writeFileSync(receipt, JSON.stringify({
-    [repair.runs[0].agent_id]: 'fresh-repair-session',
-    [repair.runs[1].agent_id]: oldSession,
+    [repair.launchable[0]]: oldSession,
   }));
   const rejected = f.fail('record-sessions', 'smoke', '--round', '2');
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /belongs to round 1/);
   assert.deepEqual(f.exec('repair', 'smoke'), repair);
-  f.confirm(repair);
-  const confirmed = f.exec('record-sessions', 'smoke', '--round', '2');
-  assert.ok(confirmed.runs.every((run: { status: string }) => run.status === 'RUNNING'));
   assert.equal(f.exec('recover', 'smoke').tasks[0].runs.length, 2);
-  for (const run of repair.runs) f.report(repair, run);
+  f.execute(repair);
   assert.equal(f.exec('collect', 'smoke', '--round', '2').verdict.status, 'PASS');
   const integrator = f.startIntegration();
   assert.equal(integrator.round, 3);
@@ -137,8 +145,7 @@ test('failed review repairs affected roles, resumes across CLI processes, and ca
 test('missing integration evidence fails closed', t => {
   const f = setup(t);
   const batch: Batch = f.exec('dispatch', 'smoke');
-  f.confirm(batch);
-  for (const run of batch.runs) f.report(batch, run);
+  f.execute(batch);
   f.exec('collect', 'smoke');
   const integrator = f.startIntegration();
   const proof = f.signOff(integrator);
@@ -152,8 +159,7 @@ test('missing integration evidence fails closed', t => {
 test('same Git status with changed bytes after integration cannot reach DONE', t => {
   const f = setup(t);
   const batch: Batch = f.exec('dispatch', 'smoke');
-  f.confirm(batch);
-  for (const run of batch.runs) f.report(batch, run);
+  f.execute(batch);
   f.exec('collect', 'smoke');
   const finalBatch = f.startIntegration();
   const candidate = join(f.checkout, 'README.md');
@@ -170,12 +176,11 @@ test('failed reviews can continue past three rounds until they pass', t => {
   let batch: Batch = f.exec('dispatch', 'smoke');
   for (const expected of [1, 2, 3, 4]) {
     assert.equal(batch.round, expected);
-    f.confirm(batch);
-    for (const run of batch.runs) f.report(batch, run, run.role === 'implementer' ? { status: 'FAIL', next_action: 'REPAIR' } : {});
+    f.execute(batch, run => run.role === 'reviewer' ? { status: 'FAIL', next_action: 'REPAIR' } : {});
     assert.equal(f.exec('collect', 'smoke', '--round', String(batch.round)).verdict.status, 'FAIL');
     if (expected < 4) {
       batch = f.exec('repair', 'smoke', '--round', String(batch.round));
-      assert.deepEqual(batch.runs.map(run => run.role), ['implementer']);
+      assert.deepEqual(new Set(batch.runs.map(run => run.role)), new Set(['implementer', 'reviewer']));
     }
   }
   assert.equal(f.exec('status', 'smoke').status, 'REVIEWING');

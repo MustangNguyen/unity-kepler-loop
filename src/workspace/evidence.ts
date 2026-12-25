@@ -31,7 +31,7 @@ export function workspaceFingerprint(workspace: Workspace, targetPaths: string[]
 
 export function recordWorkspaceEvidence(
   workspace: Workspace, mode: LockMode, directory: string, agentId: string, targetPaths: string[], headBefore: string | null,
-  report?: string, qaBasis?: string,
+  report?: string, qaBasis?: string, releaseReceipt = false,
 ) {
   const head = currentHead(workspace.path);
   const status = gitRead(workspace.path, 'status', '--short');
@@ -58,6 +58,7 @@ export function recordWorkspaceEvidence(
     fingerprint: workspaceFingerprint(workspace, targetPaths),
     qa_basis: qaBasis,
   } : {};
-  writeFileSync(file, JSON.stringify({ workspace, head_before: headBefore, head, status_short: status, diff, ...finalProof, captured_at: new Date().toISOString() }, null, 2));
+  writeFileSync(file, JSON.stringify({ workspace, head_before: headBefore, head, status_short: status, diff, ...finalProof,
+    ...(releaseReceipt ? { release_receipt: true } : {}), captured_at: new Date().toISOString() }, null, 2));
   return file;
 }

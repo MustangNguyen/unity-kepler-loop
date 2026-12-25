@@ -62,7 +62,9 @@ function readPlan(db: DatabaseSync, taskId?: string): RecoveryTask[] {
         report_present,
         stale: !report_present && (run.status === 'STALE'
           || (run.status === 'RUNNING' && now - Date.parse(run.updated_at) >= staleAfterMs)),
-        next_action: report_present ? 'collect_reports' : run.session_id ? 'reconcile_session' : 'reconcile_dispatch',
+        next_action: !run.session_id ? 'reconcile_dispatch'
+          : report_present && !active_locks.some(lock => lock.round === task.current_round && lock.agent_id === run.agent_id)
+            ? 'collect_reports' : 'reconcile_session',
       };
     });
     const collectable = ['DISPATCHING', 'EXECUTING', 'COLLECTING', 'REVIEWING', 'INTEGRATING', 'VERIFYING'].includes(task.status)

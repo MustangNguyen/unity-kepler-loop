@@ -70,9 +70,10 @@ export function getWorkspaceLock(db: DatabaseSync, taskId: string, token: string
     { round: number; agent_id: string; mode: LockMode; head_before: string | null; status_before: string; path: string } | undefined;
 }
 
-export function releaseWorkspaceLock(db: DatabaseSync, taskId: string, token: string) {
+export function releaseWorkspaceLock(db: DatabaseSync, taskId: string, token: string, beforeRelease?: () => void) {
   db.exec('BEGIN IMMEDIATE');
   try {
+    if (beforeRelease && getWorkspaceLock(db, taskId, token)) beforeRelease();
     const { changes } = db.prepare('DELETE FROM workspace_locks WHERE task_id=? AND token=?').run(taskId, token);
     db.exec('COMMIT');
     return Number(changes) === 1;

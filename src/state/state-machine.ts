@@ -57,19 +57,23 @@ export function getTask(db: DatabaseSync, id: string): TaskRecord | undefined {
 }
 
 export function transitionTask(db: DatabaseSync, id: string, to: TaskState, reason: string, actor: string): TaskRecord {
-  const now = new Date().toISOString();
   db.exec('BEGIN IMMEDIATE');
   try {
-    const task = getTask(db, id);
-    if (!task) throw new Error(`Task not found: ${id}`);
-    const workspaceBlock = to === 'BLOCKED' && ['WORKSPACE_CHANGED', 'ROLE_VIOLATION'].includes(reason) && !TERMINAL_STATES.has(task.status);
-    if (!workspaceBlock && !isValidTransition(task.status, to)) throw new Error(`Invalid transition: ${task.status} -> ${to}`);
-    db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(to, now, id);
-    appendEvent(db, id, 'STATE_TRANSITION', { from: task.status, to, reason, actor, timestamp: now });
-    const updated = getTask(db, id)!;
+    const updated = transitionTaskInTransaction(db, id, to, reason, actor);
     db.exec('COMMIT');
     return updated;
   } catch (error) { db.exec('ROLLBACK'); throw error; }
+}
+
+export function transitionTaskInTransaction(db: DatabaseSync, id: string, to: TaskState, reason: string, actor: string): TaskRecord {
+  const task = getTask(db, id);
+  if (!task) throw new Error(`Task not found: ${id}`);
+  const workspaceBlock = to === 'BLOCKED' && ['WORKSPACE_CHANGED', 'ROLE_VIOLATION'].includes(reason) && !TERMINAL_STATES.has(task.status);
+  if (!workspaceBlock && !isValidTransition(task.status, to)) throw new Error(`Invalid transition: ${task.status} -> ${to}`);
+  const now = new Date().toISOString();
+  db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(to, now, id);
+  appendEvent(db, id, 'STATE_TRANSITION', { from: task.status, to, reason, actor, timestamp: now });
+  return getTask(db, id)!;
 }
 
 export function isValidTransition(from: TaskState, to: TaskState): boolean {

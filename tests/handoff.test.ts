@@ -184,7 +184,7 @@ function setup(t: TestContext, extraCheck = false, staged = true, protocol = fal
     assert.equal(response.next_action, 'FIX_REPORT_IN_CURRENT_SESSION');
     return response.errors[0];
   };
-  return { checkout, resources, file, exec, reject, rework, releaseArgs, receipt, lock, unlock, report, handoff, actions, submitPlan, submitSelfCheck, submitVisualQa };
+  return { checkout, database, resources, file, exec, reject, rework, releaseArgs, receipt, lock, unlock, report, handoff, actions, submitPlan, submitSelfCheck, submitVisualQa };
 }
 
 test('a required asset blocks the writer until an approved source is available', t => {
@@ -266,8 +266,13 @@ test('controller leases require a recorded session and reject replay after relea
 test('retrying a legacy blocked implementer gates QA in the new round', t => {
   const f = setup(t, false, false);
   const legacy = f.exec('dispatch', taskId);
-  assert.deepEqual(Object.keys(f.actions(legacy.manifest)), [planner, implementer, tester, reviewer]);
-  f.receipt({ [planner]: 'old-plan', [implementer]: 'old-write', [tester]: 'old-test', [reviewer]: 'old-review' });
+  assert.deepEqual(Object.keys(f.actions(legacy.manifest)), [planner]);
+  // A prior CLI could confirm the entire roster before enforcing handoff order.
+  const oldState = openDatabase(f.database);
+  try {
+    oldState.prepare("UPDATE agent_runs SET status='RUNNING',session_id='old-' || agent_id").run();
+    oldState.prepare("UPDATE tasks SET status='EXECUTING' WHERE id=?").run(taskId);
+  } finally { oldState.close(); }
   f.report(planner, 'planner');
   f.report(implementer, 'implementer', { status: 'BLOCKED', next_action: 'BLOCKED' });
   f.report(tester, 'tester', { status: 'BLOCKED', next_action: 'BLOCKED' });
@@ -280,7 +285,6 @@ test('retrying a legacy blocked implementer gates QA in the new round', t => {
   assert.equal(retry.round, 2);
   assert.deepEqual(retry.launchable, [planner]);
   assert.match(retry.storage_check, /storage-check/);
-  assert.match(f.reject('handoff-check', taskId), /staged execution rounds only/);
   f.receipt({ [planner]: 'retry-plan' }, 2);
   const plannerLock = f.lock(planner, '--round', '2');
   const planDigest = f.submitPlan([prefab], 1, 2);
@@ -300,7 +304,7 @@ test('retrying a legacy blocked implementer gates QA in the new round', t => {
   f.submitSelfCheck(implementer, planDigest, 2, 2);
   assert.equal(f.handoff(2).status, 'WAITING');
   f.unlock(writerLock.token);
-  assert.deepEqual(f.handoff(2).launchable, [tester, reviewer]);
+  assert.deepEqual(f.handoff(2).launchable, [tester]);
   assert.equal(readFileSync(priorReport, 'utf8'), priorContent);
 });
 
@@ -367,22 +371,29 @@ test('a staged UI round withholds QA until the Implementer fixes a failed self-c
   const qa = f.handoff();
   assert.equal(qa.status, 'READY');
   assert.equal(f.actions(qa.manifest)[tester].role, 'tester');
-  assert.equal(f.actions(qa.manifest)[reviewer].role, 'reviewer');
+  assert.equal(f.actions(qa.manifest)[reviewer], undefined);
   assert.match(f.actions(qa.manifest)[tester].prompt, /agent-002\.json/);
   assert.ok(f.actions(qa.manifest)[tester].prompt.includes(`visual-qa compare --task ${taskId} --round 1 --case CASE_ID --implementation SCREENSHOT`));
-  assert.match(f.actions(qa.manifest)[reviewer].prompt, /read each report\.json under evidence\/round-001\/visual-qa/);
-  assert.doesNotMatch(f.actions(qa.manifest)[reviewer].prompt, /visual-qa (?:preflight|compare|batch|status)/);
   const recovered = f.exec('recover', taskId).tasks[0];
   assert.equal(recovered.current_round, 1);
   assert.equal(recovered.runs.find((run: { agent_id: string }) => run.agent_id === implementer).session_id, 'session-write');
 
-  f.receipt({ [tester]: 'session-test', [reviewer]: 'session-review' });
+  f.receipt({ [tester]: 'session-test' });
+  f.reject('workspace-check', taskId, '--agent', reviewer);
+  f.file('session-receipt-round-1.json', { [reviewer]: 'session-review' });
+  f.reject('record-sessions', taskId);
   const testerLock = f.lock(tester);
   f.report(tester, 'tester');
   f.submitVisualQa();
+  assert.equal(f.handoff().status, 'WAITING');
+  f.reject('workspace-check', taskId, '--agent', reviewer);
   assert.equal(f.exec('visual-qa', 'status', '--task', taskId, '--round', '1').status, 'PASS');
   assert.equal(f.exec('visual-qa', 'status', '--task', taskId, '--round', '2').status, 'BLOCKED');
   f.unlock(testerLock.token);
+  assert.deepEqual(f.handoff().launchable, [reviewer]);
+  assert.match(f.actions(f.handoff().manifest)[reviewer].prompt, /read each report\.json under evidence\/round-001\/visual-qa/);
+  assert.doesNotMatch(f.actions(f.handoff().manifest)[reviewer].prompt, /visual-qa (?:preflight|compare|batch|status)/);
+  f.receipt({ [reviewer]: 'session-review' });
   const reviewerLock = f.lock(reviewer);
   f.report(reviewer, 'reviewer');
   f.unlock(reviewerLock.token);
@@ -396,8 +407,9 @@ test('a staged UI round withholds QA until the Implementer fixes a failed self-c
   writeFileSync(join(f.checkout, prefab), 'Updated UI closes after late edit\n');
   f.submitSelfCheck(implementer, planDigest, 3);
   f.unlock(writeLock.token);
-  assert.equal(f.handoff().status, 'READY');
-  assert.match(f.reject('collect', taskId), /checkout|fingerprint|changed/i);
+  assert.match(f.handoff().reason, /older handoff/);
+  assert.deepEqual(f.handoff().launchable, []);
+  assert.match(f.reject('collect', taskId), /older handoff/);
 
   // The same QA slots must recheck the new candidate before collection.
   const retest = f.lock(tester);
@@ -441,7 +453,7 @@ test('repair inherits the accepted plan, rechecks before opening the affected te
   f.unlock(writer.token);
   assert.equal(f.handoff().status, 'READY');
 
-  f.receipt({ [tester]: 'round-one-tester', [reviewer]: 'round-one-reviewer' });
+  f.receipt({ [tester]: 'round-one-tester' });
   const testLock = f.lock(tester);
   f.report(tester, 'tester', {
     status: 'FAIL', next_action: 'REPAIR',
@@ -450,6 +462,8 @@ test('repair inherits the accepted plan, rechecks before opening the affected te
   });
   f.submitVisualQa();
   f.unlock(testLock.token);
+  assert.deepEqual(f.handoff().launchable, [reviewer]);
+  f.receipt({ [reviewer]: 'round-one-reviewer' });
   const reviewLock = f.lock(reviewer);
   f.report(reviewer, 'reviewer');
   f.unlock(reviewLock.token);
@@ -536,7 +550,7 @@ test('report protocol validates and finalizes a staged manual workflow before ea
   f.unlock(writeLock.token, finalize(implementer));
   assert.equal(f.handoff().stage, 'QA');
 
-  f.receipt({ [tester]: 'test-protocol', [reviewer]: 'review-protocol' });
+  f.receipt({ [tester]: 'test-protocol' });
   const visual = 'evidence/round-001/visual-qa/screen/report.json';
   const testLock = f.lock(tester);
   f.report(tester, 'tester');
@@ -544,6 +558,8 @@ test('report protocol validates and finalizes a staged manual workflow before ea
   f.submitVisualQa();
   register(tester, visual);
   f.unlock(testLock.token, finalize(tester));
+  assert.deepEqual(f.handoff().launchable, [reviewer]);
+  f.receipt({ [reviewer]: 'review-protocol' });
   const reviewLock = f.lock(reviewer);
   f.report(reviewer, 'reviewer');
   register(reviewer, visual);

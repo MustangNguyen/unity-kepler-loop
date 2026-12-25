@@ -69,7 +69,7 @@ export function agentPrompt(input: StartActionInput): string {
       'If HANDOFF_WAITING, wait for the Controller to record your native session ID before retrying the lock.',
       ...(role === 'implementer' ? ['If this work uses Unity or Unity MCP, add --unity to that initial agent-lock command.'] : []),
     ] : []),
-    'Do no task work until you hold the returned lock token. If LOCK_BUSY, wait for the Controller; if WORKSPACE_CHANGED, stop.',
+    'Do no task work until you hold the returned lock token. If HANDOFF_WAITING, wait for the Controller to record your native session ID and retry. If LOCK_BUSY, wait for the Controller; if WORKSPACE_CHANGED, stop.',
   ]),
   `Read: ${resolve(resources, 'intake/task-contract.json')}, ${resolve(resources, 'intake/requirement-contract.json')}, and the repository README.`,
   `Scope: ${role === 'implementer' || role === 'integrator' ? 'edit only approved target paths in this checkout' : 'repository read-only; write only reports and evidence'}`,
@@ -124,25 +124,33 @@ export class ManualKeplerAdapter implements KeplerAdapter {
  async createTask(input:CreateTaskInput){const id=randomUUID();return {id,title:input.title,status:'created' as const};}
  async attachResource(taskId:string,resource:ResourceInput){const dir=resolve(this.root,'manual',taskId);mkdirSync(dir,{recursive:true});writeFileSync(resolve(dir,`${resource.kind}.json`),JSON.stringify(resource,null,2));}
  async startAction(input: StartActionInput): Promise<KeplerSession> {
-  const id = `${input.taskId}-${input.round}-${input.agentId}`;
+  return this.prepareActions([input], false)[0];
+ }
+ prepareActions(inputs: StartActionInput[], replace = true): KeplerSession[] {
+  if (!inputs.length) return [];
+  const input = inputs[0];
   const dir = resolve(this.root, 'manual', input.taskId, `round-${input.round}`);
   mkdirSync(dir, { recursive: true });
-  const prompt = agentPrompt(input);
   const manifestPath = resolve(dir, input.manifestStage ? `kepler-dispatch-${input.manifestStage}.json` : 'kepler-dispatch.json');
-  const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {
+  const manifest = !replace && existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {
    task_id: input.taskId, round: input.round, status: 'prepared', actions: {},
   };
-  const promptPath = resolve(dir, `${id}.prompt.md`);
-  writeFileSync(promptPath, prompt);
-  manifest.actions[input.agentId] = {
-   title: `Unity kepler loop ${input.role} [${id}]`, available_on: 'Tasks',
-   role: input.role, prompt, prompt_path: promptPath, report_path: input.reportPath,
-   workspace: input.workspace, lock: lockModeFor(input.role), lock_owner: input.lockOwner ?? 'agent',
-  };
+  const sessions = inputs.map(action => {
+   const id = `${action.taskId}-${action.round}-${action.agentId}`;
+   const prompt = agentPrompt(action);
+   const promptPath = resolve(dir, `${id}.prompt.md`);
+   writeFileSync(promptPath, prompt);
+   manifest.actions[action.agentId] = {
+    title: `Unity kepler loop ${action.role} [${id}]`, available_on: 'Tasks',
+    role: action.role, prompt, prompt_path: promptPath, report_path: action.reportPath,
+    workspace: action.workspace, lock: lockModeFor(action.role), lock_owner: action.lockOwner ?? 'agent',
+   };
+   return { id, status: 'prepared' as const, prompt };
+  });
   const temp = manifestPath + '.' + randomUUID() + '.tmp';
   writeFileSync(temp, JSON.stringify(manifest, null, 2));
   renameSync(temp, manifestPath);
-  return { id, status: 'prepared', prompt };
+  return sessions;
  }
  async sendPrompt(){ throw new Error('Send the prompt from the Kepler session.'); }
  async getSession(id: string){ return {id,status:'prepared' as const}; }
