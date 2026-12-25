@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, extname, relative, resolve, dirname } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
@@ -41,7 +41,7 @@ function guidFor(path:string){return sha(Buffer.from(path)).slice(0,32);}
 function scanFiles(root:string):string[]{const out:string[]=[];if(!existsSync(root))return out;for(const ent of readdirSync(root,{withFileTypes:true})){const p=resolve(root,ent.name);if(ent.isDirectory())out.push(...scanFiles(p));else out.push(p);}return out;}
 export function projectIdFor(root:string,remote?:string){let origin=remote??'';if(!origin){try{origin=execFileSync('git',['config','--get','remote.origin.url'],{cwd:root,encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();}catch{}}return sha(Buffer.from(`${resolve(root)}|${origin}`)).slice(0,16);}
 export function indexPath(stateRoot:string,repoId:string){return resolve(stateRoot,'state','projects',repoId,'asset-index.json');}
-export function buildAssetIndex(projectRoot:string, projectId:string, stateRoot=projectRoot):AssetIndex {const outPath=indexPath(stateRoot,projectId);const old:AssetIndex|undefined=existsSync(outPath)?JSON.parse(readFileSync(outPath,'utf8')):undefined;const oldByPath=new Map((old?.assets??[]).map(x=>[x.asset_path,x]));const assets:AssetRecord[]=[];const root=resolve(projectRoot,'Assets');for(const file of scanFiles(root)){const rel=relative(projectRoot,file).replaceAll('\\','/');if(isScreenshot(rel))continue;const st=statSync(file), ext=extFormat(file), oldRec=oldByPath.get(rel);if(oldRec&&oldRec.byte_size===st.size&&oldRec.mtime_ns===Math.round(st.mtimeMs*1000000)) {assets.push(oldRec);continue;}const bytes=readFileSync(file), p=decodeAsset(bytes,file), n=normalized(bytes,file);const kind:AssetKind=p?'image':ext==='svg'?'svg':fontExt.has(ext)?'font':imageExt.has(ext)?'image':'binary';const rec:AssetRecord={asset_path:rel,guid:oldRec?.guid??guidFor(rel),kind,format:ext,byte_sha256:sha(bytes),normalized_sha256:n.hash,normalized_size:n.size,byte_size:bytes.length,source:oldRec?.source??'adopted',status:'verified',indexed_at:now(),mtime_ns:Math.round(st.mtimeMs*1000000),...(p?{width:p.width,height:p.height,channels:4,has_alpha:true,pixel_count:p.width*p.height}: {})};rec.candidate_key=candidateKey(rec);assets.push(rec);}const idx:AssetIndex={schema_version:1,project_id:projectId,generated_at:now(),assets};idx.secondary_index={};for(const a of assets){const k=a.candidate_key??candidateKey(a);(idx.secondary_index[k]??=[]).push(a.asset_path);}mkdirSync(dirname(outPath),{recursive:true});writeFileSync(resolve(dirname(outPath),'project.json.tmp'),JSON.stringify({project_id:projectId,repository_root:resolve(projectRoot),generated_at:idx.generated_at},null,2));renameSync(resolve(dirname(outPath),'project.json.tmp'),resolve(dirname(outPath),'project.json'));writeFileSync(outPath+'.tmp',JSON.stringify(idx,null,2));renameSync(outPath+'.tmp',outPath);return idx; }
+export function buildAssetIndex(projectRoot:string, projectId:string, stateRoot=projectRoot, persist=true):AssetIndex {const outPath=indexPath(stateRoot,projectId);const old:AssetIndex|undefined=existsSync(outPath)?JSON.parse(readFileSync(outPath,'utf8')):undefined;const oldByPath=new Map((old?.assets??[]).map(x=>[x.asset_path,x]));const assets:AssetRecord[]=[];const root=resolve(projectRoot,'Assets');for(const file of scanFiles(root)){const rel=relative(projectRoot,file).replaceAll('\\','/');if(isScreenshot(rel))continue;const st=statSync(file), ext=extFormat(file), oldRec=oldByPath.get(rel);if(oldRec&&oldRec.byte_size===st.size&&oldRec.mtime_ns===Math.round(st.mtimeMs*1000000)) {assets.push(oldRec);continue;}const bytes=readFileSync(file), p=decodeAsset(bytes,file), n=normalized(bytes,file);const kind:AssetKind=p?'image':ext==='svg'?'svg':fontExt.has(ext)?'font':imageExt.has(ext)?'image':'binary';const rec:AssetRecord={asset_path:rel,guid:oldRec?.guid??guidFor(rel),kind,format:ext,byte_sha256:sha(bytes),normalized_sha256:n.hash,normalized_size:n.size,byte_size:bytes.length,source:oldRec?.source??'adopted',status:'verified',indexed_at:now(),mtime_ns:Math.round(st.mtimeMs*1000000),...(p?{width:p.width,height:p.height,channels:4,has_alpha:true,pixel_count:p.width*p.height}: {})};rec.candidate_key=candidateKey(rec);assets.push(rec);}const idx:AssetIndex={schema_version:1,project_id:projectId,generated_at:now(),assets};idx.secondary_index={};for(const a of assets){const k=a.candidate_key??candidateKey(a);(idx.secondary_index[k]??=[]).push(a.asset_path);}if(!persist)return idx;mkdirSync(dirname(outPath),{recursive:true});writeFileSync(resolve(dirname(outPath),'project.json.tmp'),JSON.stringify({project_id:projectId,repository_root:resolve(projectRoot),generated_at:idx.generated_at},null,2));renameSync(resolve(dirname(outPath),'project.json.tmp'),resolve(dirname(outPath),'project.json'));writeFileSync(outPath+'.tmp',JSON.stringify(idx,null,2));renameSync(outPath+'.tmp',outPath);return idx; }
 export function loadAssetIndex(path:string):AssetIndex{return JSON.parse(readFileSync(path,'utf8'));}
 function compare(a:Pixel,b:Pixel,tolerance=0){if(a.width!==b.width||a.height!==b.height)return 0;let matches=0,total=a.width*a.height;for(let i=0;i<a.data.length;i+=4){if(Math.abs(a.data[i]-b.data[i])<=tolerance&&Math.abs(a.data[i+1]-b.data[i+1])<=tolerance&&Math.abs(a.data[i+2]-b.data[i+2])<=tolerance&&Math.abs(a.data[i+3]-b.data[i+3])<=tolerance)matches++;}return matches/total;}
 export function resolveAsset(input:ResolveInput,index:AssetIndex,projectRoot:string,options:{channel_tolerance?:number;minimum_similarity?:number}={}):ResolveResult {
@@ -77,13 +77,32 @@ export function validateAssetProvenance(registryDir:string,projectRoot:string,ta
 
 export function assertImportAllowed(result:ResolveResult){ if(result.status==='AMBIGUOUS'||result.status==='ERROR') throw new Error(`Asset import blocked: ${result.status}${result.error?` - ${result.error}`:''}`); return result; }
 
-export function importAssetThroughGate(sourcePath:string, projectRoot:string, index:AssetIndex, options:{figma_node_id?:string; fileKey?:string; revision?:string; registryRoot?:string}={}): {result:ResolveResult; imported_path?:string; index:AssetIndex} {
- const source=resolve(sourcePath); const result=resolveAsset({bytes:readFileSync(source),fileName:source,figma_node_id:options.figma_node_id},index,projectRoot);
+export function importAssetThroughGate(sourcePath:string, projectRoot:string, index:AssetIndex, options:{figma_node_id?:string; fileKey?:string; revision?:string; registryRoot?:string; importPath?:string; sourceSha256?:string; stateRoot?:string}={}): {result:ResolveResult; imported_path?:string; index:AssetIndex} {
+ const source=resolve(sourcePath); const bytes=readFileSync(source);
+ if (options.sourceSha256 && sha(bytes) !== options.sourceSha256) throw new Error('Prepared source changed before import');
+ const result=resolveAsset({bytes,fileName:source,figma_node_id:options.figma_node_id},index,projectRoot);
  if(result.status==='MATCH') return {result,index};
  if(result.status==='AMBIGUOUS'||result.status==='ERROR') return {result,index};
- const ext=extname(source).toLowerCase(); const base=basename(source,ext).replace(/[^a-zA-Z0-9_.-]+/g,'_')||'figma_asset'; const dir=resolve(projectRoot,'Assets','Figma'); mkdirSync(dir,{recursive:true}); let destination=resolve(dir,base+ext), n=2; while(existsSync(destination)) destination=resolve(dir,`${base}_${n++}${ext}`); copyFileSync(source,destination);
- const next=buildAssetIndex(projectRoot,index.project_id,options.registryRoot??projectRoot); const imported=next.assets.find(a=>a.asset_path===relative(projectRoot,destination).replaceAll('\\','/')); if(imported) { imported.source='figma_import'; const persisted=indexPath(options.registryRoot??projectRoot,next.project_id); writeFileSync(persisted+'.tmp',JSON.stringify(next,null,2)); renameSync(persisted+'.tmp',persisted); }
- const finalResult=resolveAsset({bytes:readFileSync(source),fileName:source,figma_node_id:options.figma_node_id},next,projectRoot); if(options.fileKey&&options.revision&&options.registryRoot&&finalResult.status==='MATCH') recordNodeMapping(options.registryRoot,options.fileKey,options.revision,finalResult);
+ const ext=extname(source).toLowerCase(); const base=basename(source,ext).replace(/[^a-zA-Z0-9_.-]+/g,'_')||'figma_asset'; let destination: string;
+ if (options.importPath) {
+  if (!/^Assets\/Figma\/[a-zA-Z0-9_-]+\.[a-z0-9]+$/.test(options.importPath)) throw new Error('Invalid prepared import path');
+  const physicalProject = realpathSync(projectRoot);
+  for (const folder of ['Assets', 'Assets/Figma']) {
+   const dir = resolve(physicalProject, folder);
+   if (!existsSync(dir) && folder !== 'Assets') mkdirSync(dir);
+   if (realpathSync(dir) !== dir || !statSync(dir).isDirectory()) throw new Error('Import directory is outside task checkout');
+  }
+  destination = resolve(projectRoot, options.importPath);
+  if (existsSync(destination + '.meta')) throw new Error('Import metadata already exists');
+  writeFileSync(destination, bytes, { flag: 'wx' });
+ } else {
+  const dir=resolve(projectRoot,'Assets','Figma'); mkdirSync(dir,{recursive:true}); destination=resolve(dir,base+ext);
+  let n=2; while(existsSync(destination)) destination=resolve(dir,`${base}_${n++}${ext}`);
+  copyFileSync(source,destination);
+ }
+ const stateRoot=options.stateRoot??options.registryRoot??projectRoot;
+ const next=buildAssetIndex(projectRoot,index.project_id,stateRoot); const imported=next.assets.find(a=>a.asset_path===relative(projectRoot,destination).replaceAll('\\','/')); if(imported) { imported.source='figma_import'; const persisted=indexPath(stateRoot,next.project_id); writeFileSync(persisted+'.tmp',JSON.stringify(next,null,2)); renameSync(persisted+'.tmp',persisted); }
+ const finalResult=resolveAsset({bytes,fileName:source,figma_node_id:options.figma_node_id},next,projectRoot); if(options.fileKey&&options.revision&&options.registryRoot&&finalResult.status==='MATCH') recordNodeMapping(options.registryRoot,options.fileKey,options.revision,finalResult);
  return {result:finalResult,imported_path:relative(projectRoot,destination).replaceAll('\\','/'),index:next};
 }
 export function importAssetThroughStrictGate(input:{sourcePath:string;projectRoot:string;index:AssetIndex;fileKey:string;revision:string;figmaNodeId:string;registryRoot:string}) {
