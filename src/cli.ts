@@ -3,7 +3,7 @@ import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { evaluateReadiness, figmaResourceManifestSchema, assetUsageManifestSchema, taskContractSchema, taskIdSchema, leaseReadySchema, leaseGrantedSchema, leaseDoneSchema } from './validation/schemas.js';
-import { fetchSources, sourcePreflight } from './resources/asset-source.js';
+import { effectiveTargetPaths, fetchSources, resolveSelectedSource, sourcePreflight } from './resources/asset-source.js';
 import { resolveFigmaResources } from './resources/figma-resolver.js';
 import { createTask, getTask, transitionTask } from './state/state-machine.js';
 import { appendEvent } from './state/events.js';
@@ -13,7 +13,7 @@ import { addReportEvidence, checkReport, finalizeReport, initReport, reportProto
 import { type ReportRun, collectReports, calculateVerdict, writeEvidenceManifest } from './orchestration/verdict.js';
 import { approveContract, assertNoAgentLocks, contractFor, reviewBatch, verifyIntegration } from './orchestration/finalize.js';
 import { recover } from './orchestration/recovery.js';
-import { auditBindings, assertHandoffCollect, assertHandoffSlot, checkHandoff, enableStagedWorkflow, handoffLaunch, handoffStatus, isStagedWorkflow, qaBasis } from './orchestration/handoff.js';
+import { auditBindings, diagnoseBindings, assertHandoffCollect, assertHandoffSlot, checkHandoff, enableStagedWorkflow, failedImplementationForRepair, handoffLaunch, handoffStatus, isStagedWorkflow, qaBasis, refreshPreparedSources } from './orchestration/handoff.js';
 import { makeAdapter } from './adapters/kepler.js';
 import { controllerCommand, controllerLeaseInstructions, installReportProtocol, writeControllerBootstrap } from './orchestration/controller-session.js';
 import type { AgentRole } from './domain/types.js';
@@ -36,9 +36,9 @@ const print = (value: unknown) => console.log(JSON.stringify(value));
 async function main() {
   const { positionals: [command, first, second], values } = parseArgs({
     allowPositionals: true, options: {
-      adapter: { type: 'string' }, ticket: { type: 'string' }, round: { type: 'string' },
+      prepare: { type: 'boolean' }, diagnose: { type: 'boolean' }, adapter: { type: 'string' }, ticket: { type: 'string' }, round: { type: 'string' },
       ui: { type: 'boolean' }, help: { type: 'boolean' },
-      'controller-root': { type: 'string' }, project: { type: 'string' }, file: { type: 'string' }, task: { type: 'string' }, node: { type: 'string' }, 'file-key': { type: 'string' }, revision: { type: 'string' }, 'workspace-owner': { type: 'string' },
+      'controller-root': { type: 'string' }, project: { type: 'string' }, file: { type: 'string' }, task: { type: 'string' }, 'asset-id': { type: 'string' }, node: { type: 'string' }, 'file-key': { type: 'string' }, revision: { type: 'string' }, 'workspace-owner': { type: 'string' },
       agent: { type: 'string' }, token: { type: 'string' }, unity: { type: 'boolean' }, catalog: { type: 'string' }, 'mcp-server': { type: 'string' }, 'access-scope': { type: 'string' },
       session: { type: 'string' }, checkout: { type: 'string' }, branch: { type: 'string' }, request: { type: 'string' },
       'report-protocol': { type: 'boolean' }, message: { type: 'string' }, role: { type: 'string' },
@@ -78,6 +78,32 @@ async function main() {
       const idx = loadAssetIndex(path); return console.log(JSON.stringify({ project_id: idx.project_id, path, assets: idx.assets.length, generated_at: idx.generated_at }));
     }
     throw new Error('Usage: kepler-loop asset-index build|status --project PROJECT_ID|PATH');
+  }
+  if ((command === 'asset-resolve' || command === 'asset-import') && values['asset-id']) {
+    const taskId = taskIdSchema.parse(values.task);
+    if (!values.file) throw new Error('Provide --file PATH.');
+    const resources = resolve(stateRoot, 'resources/tasks', taskId);
+    const contract = taskContractSchema.parse(json(resolve(resources, 'intake/task-contract.json')));
+    const project = resolve(values.project ?? contract.repository.path);
+    if (contract.task_id !== taskId || project !== resolve(contract.repository.path)) {
+      throw new Error('Asset selection does not match the task checkout.');
+    }
+    const projectId = projectIdFor(project);
+    const index = loadAssetIndex(indexPath(stateRoot, projectId));
+    const { result, import_path, sourceSha256 } = resolveSelectedSource(resources, values['asset-id'], values.file,
+      index, project, { taskId, node: values.node, fileKey: values['file-key'], revision: values.revision });
+    const registryRoot = resolve(stateRoot, 'state/projects', projectId);
+    if (command === 'asset-import' && result.status === 'NOT_FOUND') {
+      const imported = importAssetThroughGate(values.file, project, index, {
+        figma_node_id: values.node, fileKey: values['file-key'], revision: values.revision,
+        registryRoot, stateRoot, importPath: import_path, sourceSha256,
+      });
+      if (imported.result.status !== 'MATCH' || imported.result.selected_asset?.path !== import_path) process.exitCode = 2;
+      return print({ status: imported.result.status, result: imported.result, imported_path: imported.imported_path });
+    }
+    if (result.status === 'MATCH') recordNodeMapping(registryRoot, values['file-key']!, values.revision!, result);
+    if (result.status === 'AMBIGUOUS' || result.status === 'ERROR') process.exitCode = 2;
+    return print(command === 'asset-import' ? { status: result.status, result } : { ...result, import_path });
   }
   if (command === 'asset-import') {
     const file = values.file as string | undefined; if (!file) throw new Error('Provide --file PATH.');
@@ -185,10 +211,13 @@ async function main() {
   const round = Number(values.round ?? second ?? 1);
   if ([...reportCommands, 'dispatch', 'repair', 'record-sessions', 'handoff-check', 'collect', 'verdict', 'agent-lock', 'controller-lock', 'controller-unlock', 'workspace-check'].includes(command) &&
       (!Number.isSafeInteger(round) || round < 1)) throw new Error('Round must be a positive integer.');
+  if (values.diagnose && command !== 'source-audit') throw new Error('--diagnose is only supported by source-audit.');
+  const auditDiagnostic = command === 'source-audit' && values.diagnose;
+  const refreshSources = command === 'source-preflight' && values.prepare;
   const adapter = ['dispatch', 'repair', 'retry-blocked', 'integrate', 'handoff-check'].includes(command) ? makeAdapter(adapterName, resources) : undefined;
   const database = resolve(stateRoot, 'state/loop.db');
   const db = (() => {
-    try { return openDatabase(database, reportCommands.includes(command)); }
+    try { return openDatabase(database, reportCommands.includes(command) || !!refreshSources || !!auditDiagnostic); }
     catch (error) { throw explainDatabaseError(error, database); }
   })();
   try {
@@ -211,6 +240,20 @@ async function main() {
       return print({ recovered: tasks.length, tasks });
     }
     const taskId = id!;
+    if (refreshSources) {
+      const task = getTask(db, taskId);
+      const lease = values.token && getWorkspaceLock(db, taskId, values.token);
+      if (!task?.workspace || task.current_round !== round || task.status !== 'EXECUTING' || !lease ||
+          lease.round !== round || lease.mode === 'read') throw new Error('Source refresh requires the current Implementer lease.');
+      const workspace = assertWorkspace(task.workspace, sessionPath);
+      const contract = contractFor(db, resources, taskId);
+      if (lease.path !== workspace.path || resolve(contract.repository.path) !== workspace.path) {
+        throw new Error('Source refresh checkout does not match the task.');
+      }
+      const reason = refreshPreparedSources(db, { taskId, round, resources, contract }, lease.agent_id);
+      if (reason) process.exitCode = 2;
+      return print(reason ? { status: 'BLOCKED', reason } : { status: 'READY' });
+    }
     if (isIntake) {
       const ticket = resolve(intake, 'raw-ticket.md');
       if (existsSync(ticket) && readFileSync(ticket, 'utf8') !== raw) throw new Error('Task ID already has a different ticket.');
@@ -245,6 +288,17 @@ async function main() {
       "SELECT 1 FROM agent_runs WHERE round_id=? AND role='integrator'"
     ).get(`${taskId}-round-${number}`);
     const handoffContext = (number: number) => ({ taskId, round: number, resources, contract: contractFor(db, resources, taskId) });
+    if (auditDiagnostic) {
+      if (!Number.isSafeInteger(round) || round < 1 || round > task.current_round || !task.workspace) {
+        throw new Error('Use an existing task round for source-audit --diagnose.');
+      }
+      const workspace = assertWorkspace(task.workspace, sessionPath);
+      const context = handoffContext(round);
+      if (resolve(context.contract.repository.path) !== workspace.path) throw new Error('Diagnostic checkout does not match the task.');
+      const diagnostic = diagnoseBindings(db, context);
+      if (diagnostic.counts.blocked || diagnostic.counts.unresolved || diagnostic.errors.length) process.exitCode = 2;
+      return print(diagnostic);
+    }
     if (command === 'status') return print(staged ? { ...task, handoff: handoffStatus(db, taskId, task.current_round) } : task);
     const agentRun = (number: number, agentId: string) => db.prepare(
       'SELECT id,agent_id,role,status,report_path,session_id,lock_owner FROM agent_runs WHERE round_id=? AND agent_id=?'
@@ -334,7 +388,7 @@ async function main() {
         const report = typeof path === 'string' ? path : undefined;
         const basis = stagedRun?.role === 'tester' || stagedRun?.role === 'reviewer'
           ? qaBasis(db, handoffContext(lock.round)) : undefined;
-        evidence = recordWorkspaceEvidence(workspace, lock.mode, directory, lock.agent_id, contract?.data?.repository.target_paths ?? [], lock.head_before, report, basis);
+        evidence = recordWorkspaceEvidence(workspace, lock.mode, directory, lock.agent_id, contract?.data ? effectiveTargetPaths(resources, contract.data) : [], lock.head_before, report, basis);
         captured = true;
       } finally {
         if (captured || (!controllerUnlock && (!protocol || lock.round === 0))) releaseWorkspaceLock(db, taskId, values.token);
@@ -542,6 +596,28 @@ async function main() {
       const instruction = `Repair only findings from round ${round}. Read the previous reports under ${previous}. Re-check the affected acceptance criteria. Report whether the findings were resolved.`;
       if (existing && task.current_round === round + 1 && ['REPAIRING', 'DISPATCHING', 'EXECUTING'].includes(task.status)) {
         return print(await prepare(round + 1, [], instruction));
+      }
+      const implementationFailure = 'failed implementation handoff before QA';
+      const resumingImplementationRepair = task.status === 'REPAIRING' && db.prepare(
+        "SELECT json_extract(payload,'$.reason') AS reason FROM events WHERE task_id=? AND event_type='STATE_TRANSITION' ORDER BY id DESC LIMIT 1"
+      ).get(taskId)?.reason === implementationFailure;
+      if (stagedRound(round) && (task.status === 'EXECUTING' || resumingImplementationRepair)) {
+        // The bundled workflows allow two repair rounds after the initial execution round.
+        if (round !== task.current_round) throw new Error('Use the current round for implementation repair.');
+        if (round >= 3) throw new Error('Implementation repair limit reached (two repair rounds).');
+        const verifyFailure = () => {
+          assertNoAgentLocks(db, taskId);
+          const writer = failedImplementationForRepair(db, { taskId, round, resources, contract });
+          if (protocol) requireFinalizedReport(db, { taskId, round, resources, run: writer });
+        };
+        if (resumingImplementationRepair) verifyFailure();
+        else transitionTask(db, taskId, 'REPAIRING', implementationFailure, 'controller', current => {
+          if (current.status !== 'EXECUTING' || current.current_round !== round) {
+            throw new Error('Execution round changed during repair preparation.');
+          }
+          verifyFailure();
+        });
+        return print(await prepare(round + 1, ['implementer', 'tester', 'reviewer'], instruction));
       }
       const blockedVisualQa = task.status === 'BLOCKED' && task.reason === 'AGENT_BLOCKED' && visualQaRequired(contract, resources)
         ? validateVisualQaCaseArtifact(contract, resources, true) : undefined;

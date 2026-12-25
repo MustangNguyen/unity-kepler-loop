@@ -1,3 +1,4 @@
+import { effectiveTargetPaths } from '../resources/asset-source.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -267,11 +268,12 @@ export function finalizeReport(db: DatabaseSync, slot: Slot, workspace: Workspac
   }
   const basis = ['tester', 'reviewer'].includes(slot.run.role) && isStagedWorkflow(db, slot.taskId, slot.round)
     ? qaBasis(db, { ...slot, contract }) : undefined;
+  const targets = effectiveTargetPaths(slot.resources, contract);
   writeJson(files.report, report);
   const report_sha256 = digestFile(files.report);
   const evidence = recordWorkspaceEvidence(workspace, lock.mode, resolve(slot.resources, 'evidence', roundName(slot.round)),
-    slot.run.agent_id, contract.repository.target_paths, lock.head_before, files.report, basis);
-  const fingerprint = workspaceFingerprint(workspace, contract.repository.target_paths);
+    slot.run.agent_id, targets, lock.head_before, files.report, basis);
+  const fingerprint = workspaceFingerprint(workspace, targets);
   writeJson(files.receipt, { revision, digest, report_sha256, fingerprint, token: lock.token } satisfies Receipt);
   return { status: 'READY', report_path: relative(slot.resources, files.report), report_sha256, revision, evidence };
 }
@@ -279,7 +281,7 @@ export function finalizeReport(db: DatabaseSync, slot: Slot, workspace: Workspac
 export function requireFinalizedReport(db: DatabaseSync, slot: Slot, lease?: { token: string; workspace: Workspace }) {
   const { previous, digest, rawSha, contract, files } = checkReport(db, slot);
   if (!previous || previous.digest !== digest || previous.report_sha256 !== rawSha ||
-      (lease && (previous.token !== lease.token || previous.fingerprint !== workspaceFingerprint(lease.workspace, contract.repository.target_paths)))) {
+      (lease && (previous.token !== lease.token || previous.fingerprint !== workspaceFingerprint(lease.workspace, effectiveTargetPaths(slot.resources, contract))))) {
     fail(slot, 'report_path', 'REPORT_NOT_FINALIZED', 'Run report-finalize on the current report, evidence and workspace before release.');
   }
   return { report_path: relative(slot.resources, files.report), report_sha256: rawSha };

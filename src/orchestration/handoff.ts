@@ -1,4 +1,4 @@
-import { prepareSources, verifySourceBindings } from '../resources/asset-source.js';
+import { diagnoseSourceBindings, effectiveTargetPaths, prepareSources, verifySourceBindings } from '../resources/asset-source.js';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { posix, resolve } from 'node:path';
@@ -57,7 +57,7 @@ function currentFile(root: string, path: string, digest: string) {
 }
 
 function fingerprint(db: DatabaseSync, c: Context) {
-  return workspaceFingerprint(getTask(db, c.taskId)!.workspace!, c.contract.repository.target_paths);
+  return workspaceFingerprint(getTask(db, c.taskId)!.workspace!, effectiveTargetPaths(c.resources, c.contract));
 }
 
 function sameReport(db: DatabaseSync, c: Context, accepted: Receipt) {
@@ -184,7 +184,7 @@ export function handoffInstruction(db: DatabaseSync, c: Context, run: { role: st
     const checks = plan ? requiredChecks(db, c, implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path))) : [];
     return [
     links,
-    `Read ${resolve(c.resources, 'intake/figma-resource-manifest.json')}. For required assets run source-audit ${c.taskId} --round ${c.round} after binding, then register the returned evidence paths as report evidence. Use the task controller root and checkout for asset commands.`,
+    `Read ${resolve(c.resources, 'intake/figma-resource-manifest.json')}. For required assets run source-audit ${c.taskId} --round ${c.round} after binding, then register the returned evidence paths as report evidence. Use --task and --asset-id with the task controller root and checkout for all source asset commands. Import NOT_FOUND only to the prepared destination reported by asset-resolve.`,
     'Open the design references linked from the accepted plan before editing. Implement only the approved scope. Obtain a Unity lock before using the Unity Editor or Unity MCP.',
     `Run these required self_checks on the actual application flow: ${checks.map(check => check.id).join(', ')}. Fix in-scope failures in this session and rerun the affected checks.`,
     'Use the approved references and viewport for visual checks. Save your self-check captures and logs separately from official Visual QA output.',
@@ -286,7 +286,8 @@ function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: Rep
       if (binding.length !== 1 || !binding[0].evidence_path) throw new Error(`Missing approved asset binding: ${asset.asset_id}`);
     }
   }
-  if (entry.report.changed_files.some(path => !inScope(path, c.contract.repository.target_paths))) throw new Error('Implementer reported changes outside approved scope.');
+  const targets = effectiveTargetPaths(c.resources, c.contract);
+  if (entry.report.changed_files.some(path => !inScope(path, targets))) throw new Error('Implementer reported changes outside approved scope.');
   const checks = entry.report.self_checks ?? [];
   const expected = requiredChecks(db, c, plan);
   if (new Set(checks.map(check => check.id)).size !== checks.length || checks.some(check => !expected.some(item => item.id === check.id))) {
@@ -311,6 +312,28 @@ function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: Rep
   }
 }
 
+export function refreshPreparedSources(db: DatabaseSync, c: Context, agentId: string) {
+  const { plan, writer, implementation } = roundView(db, c);
+  if (writer?.agent_id !== agentId || !writer.session_id || implementation?.round === c.round ||
+      !validPlan(db, c, plan)) throw new Error('Source refresh requires the current Implementer and an accepted plan before implementation handoff.');
+  const binding = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, 'asset-bindings.json');
+  if (existsSync(binding)) throw new Error('Source bindings already exist for this round; refresh in a new implementation round.');
+  return prepareSources({ ...c, plan: implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)) });
+}
+
+export function diagnoseBindings(db: DatabaseSync, c: Context) {
+  const { plan } = roundView(db, c);
+  if (!validPlan(db, c, plan)) {
+    return diagnoseSourceBindings(c, c.round, ['No valid accepted plan for this round']);
+  }
+  let accepted: ImplementationPlan;
+  try { accepted = implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)); }
+  catch (error) {
+    return diagnoseSourceBindings(c, c.round, ['Cannot read the accepted plan: ' + String(error)]);
+  }
+  return diagnoseSourceBindings({ ...c, plan: accepted }, c.round);
+}
+
 export function auditBindings(db: DatabaseSync, c: Context) {
   const { plan, writer } = roundView(db, c);
   if (!writer?.session_id || !validPlan(db, c, plan)) throw new Error('Source audit requires an active Implementer and approved plan.');
@@ -326,6 +349,33 @@ export function validateStagedReport(db: DatabaseSync, c: Context, run: ReportRu
   }
   if (!entry.report.self_checks) throw new Error('Implementer report requires self_checks.');
   validateChecks(db, c, run, entry, plan, entry.report.status === 'PASS');
+}
+
+export function failedImplementationForRepair(db: DatabaseSync, c: Context) {
+  const { slots, plan, writer, implementation, qa } = roundView(db, c);
+  const last = handoffStatus(db, c.taskId, c.round);
+  if (!writer?.session_id || !validPlan(db, c, plan) ||
+      qa.some(run => run.session_id) || slots.some(run => run.role === 'integrator') ||
+      last?.stage !== 'IMPLEMENT' || last.agent_id !== writer.agent_id ||
+      !['BLOCKED', 'REWORK'].includes(last.status) || !implementation || implementation.round !== c.round ||
+      implementation.agent_id !== writer.agent_id || implementation.report_path !== writer.report_path ||
+      implementation.status !== last.status || implementation.plan_sha256 !== plan.plan_sha256 ||
+      implementation.plan_path !== plan.plan_path) {
+    throw new Error('Repair requires a recorded failed implementation handoff before QA starts.');
+  }
+  const entry = readRunReport(writer, c.taskId, c.round, c.resources);
+  const proof = snapshot(db, c, writer, true);
+  if (entry.report.status !== 'FAIL' || calculateVerdict([entry.report]).status !== 'FAIL' ||
+      entry.report.plan_sha256 !== plan.plan_sha256 || entry.digest !== implementation.digest ||
+      entry.revision !== implementation.revision || proof.fingerprint !== implementation.fingerprint ||
+      proof.report_sha256 !== implementation.report_sha256) {
+    throw new Error('Failed implementation report or evidence changed after handoff.');
+  }
+  const targets = effectiveTargetPaths(c.resources, c.contract);
+  if (entry.report.changed_files.some(path => !inScope(path, targets))) {
+    throw new Error('Implementer reported changes outside approved scope.');
+  }
+  return writer;
 }
 
 export function checkHandoff(db: DatabaseSync, c: Context): Result {

@@ -1,3 +1,4 @@
+import { effectiveTargetPaths } from '../resources/asset-source.js';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, posix, relative, resolve } from 'node:path';
@@ -113,15 +114,16 @@ export function verifyIntegration(db: DatabaseSync, taskId: string, resources: s
     if (visualQa.status !== 'PASS') throw new Error(`Visual QA gate ${visualQa.status}: ${JSON.stringify(visualQa)}`);
     const provenance = validateAssetProvenance(resolve(resources, '..', '..', '..', 'state', 'projects', projectIdFor(task.workspace?.path ?? contract.repository.path)), task.workspace?.path ?? contract.repository.path, taskId);
     if (!provenance.valid) throw new Error(`Asset provenance validation failed: ${provenance.failures.join('; ')}`);
+    const targets = effectiveTargetPaths(resources, contract);
     const snapshotPath = resolve(resources, 'evidence', `round-${String(task.current_round).padStart(3, '0')}`, `${run.agent_id}.workspace.json`);
     const snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8'));
     if (!task.workspace || snapshot.workspace?.path !== task.workspace.path || snapshot.workspace?.branch !== task.workspace.branch ||
-        snapshot.fingerprint !== workspaceFingerprint(task.workspace, contract.repository.target_paths)) {
+        snapshot.fingerprint !== workspaceFingerprint(task.workspace, targets)) {
       throw new Error('Checkout changed after integration evidence was captured.');
     }
     if (snapshot.report_sha256 !== digestFile(run.report_path)) throw new Error('Integration report changed after the Integrator released its lock.');
     for (const file of report.changed_files) {
-      if (!safeRepoPath(file) || !contract.repository.target_paths.some(target => {
+      if (!safeRepoPath(file) || !targets.some(target => {
         if (!safeRepoPath(target)) return false;
         const path = posix.normalize(target).replace(/\/$/, '');
         const changed = posix.normalize(file);
