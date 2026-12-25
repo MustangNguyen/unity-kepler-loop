@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { toJSONSchema } from 'zod';
-import { agentReportSchema, evaluateReadiness, implementationPlanSchema, leaseReadySchema, leaseGrantedSchema, leaseDoneSchema, validateAgentReport } from '../src/validation/schemas.js';
+import { agentReportSchema, bindingMapSchema, evaluateReadiness, implementationPlanSchema, leaseReadySchema, leaseGrantedSchema, leaseDoneSchema, validateAgentReport } from '../src/validation/schemas.js';
 
 const base = {
   task_id: 'task-1', title: 'UI task', objective: 'Build UI', priority: 'medium', deadline: null,
@@ -17,6 +17,7 @@ test('report rejects mismatched identity', () => { assert.throws(() => validateA
 
 test('published handoff and agent schemas match runtime validation', () => {
   for (const [filename, schema] of [
+    ['binding-map.json', bindingMapSchema],
     ['implementation-plan.json', implementationPlanSchema],
     ['agent-report.json', agentReportSchema],
     ['lease-ready.json', leaseReadySchema],

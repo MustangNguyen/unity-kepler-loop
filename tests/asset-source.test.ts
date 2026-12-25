@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { diagnoseSourceBindings, effectiveTargetPaths, fetchSources, prepareSources, resolveSelectedSource, sourcePreflight, verifySourceBindings } from '../src/resources/asset-source.js';
 import { importAssetThroughGate, loadAssetIndex, indexPath, projectIdFor } from '../src/assets-resolver.js';
 import { resolveFigmaResources } from '../src/resources/figma-resolver.js';
-import type { TaskContract } from '../src/validation/schemas.js';
+import { inspectMappedLocator } from '../src/assets/mapped-binding.js';
+import { bindingMapSchema, type TaskContract } from '../src/validation/schemas.js';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
 const sha256 = createHash('sha256').update(png).digest('hex');
@@ -339,4 +340,65 @@ test('import audit verifies actual Unity GUID and field binding', t => {
   assert.equal(binding.field_path, 'MonoBehaviour.m_Sprite');
   assert.equal(binding.actual_path, 'Assets/icon.png');
   assert.equal(binding.source_file, 'Assets/Book.prefab');
+});
+
+test('approved mapping audits shared sprite-sheet usage once and pins exact local fileID', t => {
+  const f = fixture(t);
+  f.set(f.source);
+  writeFileSync(join(f.intake, 'figma-assets/icon.png'), png);
+  assert.equal(prepareSources(f.context), undefined);
+  const guid = 'a'.repeat(32);
+  writeFileSync(join(f.assets, 'icon.png'), png);
+  writeFileSync(join(f.assets, 'icon.png.meta'), [
+    'guid: ' + guid, 'TextureImporter:', '  textureType: 8', '  spriteMode: 2',
+    '  spriteSheet:', '    nameFileIdTable:', '      correct: -101', '      wrong: -102',
+  ].join('\n'));
+  const locator = { game_object_path: 'Book', component: 'Image', field: 'm_Sprite' };
+  const target = 'Assets/Book.prefab';
+  const map = bindingMapSchema.parse({
+    schema_version: 1, task_id: 'task', round: 1,
+    usages: [{ usage_id: 'first', binding_id: 'icon' }, { usage_id: 'second', binding_id: 'icon' }],
+    bindings: [{ id: 'icon', asset_id: 'icon', target: { kind: 'create', path: target,
+      creation: { step: 'prefab', self_check_id: 'sprite' } }, expected_sprite: { kind: 'named_sprite', name: 'correct' },
+      verification: { kind: 'serialized', locator }, state_checks: [] }],
+  });
+  const context = { ...f.context, bindingApproval: { map, sha256: 'b'.repeat(64), checkout_fingerprint: 'c'.repeat(64),
+    states: { first: 'LOCKED', second: 'UNLOCKED' } } };
+  const diagnose = () => diagnoseSourceBindings(context, 1);
+  const targetFile = join(f.assets, 'Book.prefab');
+  const set = (fileId: number, spriteGuid = guid, duplicate = false) => {
+    const component = (id: number) => ['--- !u!114 &' + id, 'MonoBehaviour:',
+      '  m_GameObject: {fileID: 1}', '  m_Script: {fileID: 11500000, guid: fe87c0e1cc204ed48ad3b37840f39efc, type: 3}',
+      '  m_Sprite: ' + (fileId ? '{fileID: ' + fileId + ', guid: ' + spriteGuid + ', type: 3}' : '{fileID: 0}')];
+    writeFileSync(targetFile, [
+      '%YAML 1.1', '--- !u!1 &1', 'GameObject:', '  m_Component:', '  - component: {fileID: 2}',
+      ...(duplicate ? ['  - component: {fileID: 3}'] : []),
+      '  m_Name: Book', ...component(2), ...(duplicate ? component(3) : []),
+    ].join('\n'));
+  };
+  assert.deepEqual(diagnose().results.map(row => row.code), ['MISSING_TARGET', 'MISSING_TARGET']);
+  set(0);
+  assert.deepEqual(diagnose().results.map(row => row.code), ['EMPTY_FIELD', 'EMPTY_FIELD']);
+  set(-101, 'd'.repeat(32));
+  assert.deepEqual(diagnose().results.map(row => row.code), ['WRONG_GUID', 'WRONG_GUID']);
+  set(-102);
+  const wrong = diagnose();
+  assert.deepEqual(wrong.results.map(row => row.code), ['WRONG_FILE_ID', 'WRONG_FILE_ID']);
+  assert.throws(() => verifySourceBindings(context, 1), /WRONG_FILE_ID/);
+  assert.equal(existsSync(join(f.context.resources, 'evidence/round-001/asset-bindings.json')), false);
+  set(-101, guid, true);
+  assert.deepEqual(diagnose().results.map(row => row.code), ['AMBIGUOUS_LOCATOR', 'AMBIGUOUS_LOCATOR']);
+  assert.equal(inspectMappedLocator(f.context.contract.repository.path, target, { ...locator, component_index: 1 }).ok, true);
+  set(-101);
+  assert.deepEqual(diagnose().results.map(row => row.status), ['VERIFIED_SERIALIZED', 'VERIFIED_SERIALIZED']);
+  const paths = verifySourceBindings(context, 1);
+  const evidence = paths.map(path => ({ path }));
+  assert.deepEqual(verifySourceBindings(context, 1, evidence), paths);
+  const artifactPath = join(f.context.resources, 'evidence/round-001/asset-bindings.json');
+  const artifact = JSON.parse(readFileSync(artifactPath, 'utf8'));
+  assert.equal(artifact.schema_version, 2);
+  assert.equal(artifact.bindings.length, 1);
+  assert.deepEqual(artifact.results.map((row: { state: string }) => row.state), ['LOCKED', 'UNLOCKED']);
+  context.bindingApproval.checkout_fingerprint = 'd'.repeat(64);
+  assert.throws(() => verifySourceBindings(context, 1, evidence), /Binding or provenance evidence changed/);
 });
