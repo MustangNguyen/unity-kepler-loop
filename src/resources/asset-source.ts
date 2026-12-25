@@ -1,7 +1,7 @@
 import { parseUnityFiles } from '../assets/unity-yaml-parser.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, extname, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, renameSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, resolve } from 'node:path';
 import { buildAssetIndex, indexPath, projectIdFor, resolveAsset } from '../assets-resolver.js';
 import { resourceFile } from '../orchestration/verdict.js';
 import { assetUsageManifestSchema, figmaResourceManifestSchema, referenceFrames,
@@ -42,6 +42,33 @@ function contentType(bytes: Buffer, path: string, kind: string) {
   return signature[0];
 }
 
+function localFontType(bytes: Buffer, path: string, kind: string) {
+  const ext = extname(path).toLowerCase();
+  if (!['file', 'font', ext.slice(1)].includes(kind)) return;
+  if (ext === '.ttf' && bytes.length >= 12 && bytes.readUInt32BE(0) === 0x00010000) {
+    const count = bytes.readUInt16BE(4);
+    const directoryEnd = 12 + count * 16;
+    if (directoryEnd > bytes.length) return;
+    const tags = new Set<string>();
+    for (let entry = 12; entry < directoryEnd; entry += 16) {
+      const offset = bytes.readUInt32BE(entry + 8);
+      const length = bytes.readUInt32BE(entry + 12);
+      if (offset < directoryEnd || offset + length > bytes.length) return;
+      tags.add(bytes.toString('ascii', entry, entry + 4));
+    }
+    if (['cmap', 'glyf', 'head', 'loca', 'maxp'].every(tag => tags.has(tag))) return 'font/ttf';
+  }
+  if (ext === '.asset') {
+    const yaml = bytes.toString('utf8');
+    if (!/^%YAML 1\.1\r?\n%TAG !u! tag:unity3d\.com,2011:/m.test(yaml)) return;
+    const tmp = yaml.split(/^--- /m).find(doc =>
+      /^!u!114 &-?\d+\r?\nMonoBehaviour:\r?\n/.test(doc) &&
+      /^  m_Script: \{fileID: 11500000, guid: 71c1514a6bd24e1e882cebbe1904ce04, type: 3\}\r?$/m.test(doc));
+    if (tmp && ['m_FaceInfo', 'm_GlyphTable', 'm_CharacterTable', 'm_AtlasTextures', 'm_AtlasRenderMode']
+      .every(field => tmp.includes('\n  ' + field + ':'))) return 'application/x-unity-tmp-font-asset';
+  }
+}
+
 function requirements({ resources, contract, plan }: Context) {
   const required = new Set<string>();
   const declared = contract.design_reference?.assets ?? [];
@@ -67,7 +94,7 @@ function requirements({ resources, contract, plan }: Context) {
   return { required, declared, cases, usage };
 }
 
-export function sourcePreflight(context: Context) {
+export function sourcePreflight(context: Context, persist = true) {
   const { resources, contract } = context;
   const path = resolve(resources, manifestName);
   const report = {
@@ -93,19 +120,47 @@ export function sourcePreflight(context: Context) {
       throw new Error('Missing or unresolved Figma resource manifest');
     }
     const frames = new Set([...referenceFrames(manifest), ...contract.figma.frames, ...manifest.frames].map(f => f.node_id));
-    const references = [
-      ...(manifest.schema_version === 2 ? manifest.references : []),
+    const manifestReferences = manifest.schema_version === 2 ? manifest.references : [];
+    const qaPaths = new Set([
+      ...cases.map(item => item.reference_image),
+      ...(contract.design_reference?.figma_hints.reference_images ?? []),
+    ]);
+    const declaredReferences = [
+      ...manifestReferences,
       ...manifest.resources.filter(item => item.frame_name || item.usage_policy === 'REFERENCE_ONLY' ||
         (item.node_id && frames.has(item.node_id))),
-      ...cases.map(item => ({ path: item.reference_image })),
-      ...(contract.design_reference?.figma_hints.reference_images ?? []).map(path => ({ path })),
     ];
+    const references = [...declaredReferences, ...[...qaPaths].map(path => ({ path }))];
     const referenceHashes = new Set<string>();
-    for (const ref of references) {
+    const verifiedQaCopies = new Map<string, Set<string>>();
+    for (const ref of declaredReferences) {
       if ('sha256' in ref && ref.sha256) referenceHashes.add(ref.sha256);
       if (ref.path && existsSync(resolve(resources, ref.path))) {
-        referenceHashes.add(hash(readFileSync(resourceFile(resources, ref.path).physical)));
+        const bytes = readFileSync(resourceFile(resources, ref.path).physical);
+        const digest = hash(bytes);
+        referenceHashes.add(digest);
+        if ('purpose' in ref && ref.purpose === 'visual_qa' && ref.sha256 === digest) {
+          const name = basename(ref.path);
+          const copies = verifiedQaCopies.get(name) ?? new Set<string>();
+          copies.add(digest);
+          verifiedQaCopies.set(name, copies);
+        }
       }
+    }
+    for (const qaPath of qaPaths) {
+      if (!qaPath || !existsSync(resolve(resources, qaPath))) continue;
+      let physical: string;
+      try {
+        physical = resourceFile(resources, qaPath).physical;
+      } catch (error) {
+        const copies = verifiedQaCopies.get(basename(qaPath));
+        if (!isAbsolute(qaPath) || !copies || realpathSync(qaPath) !== qaPath || !statSync(qaPath).isFile()) throw error;
+        const bytes = readFileSync(qaPath);
+        if (!copies.has(hash(bytes))) throw error;
+        contentType(bytes, qaPath, 'image');
+        continue;
+      }
+      referenceHashes.add(hash(readFileSync(physical)));
     }
     for (const id of required) {
       const matches = assets.filter(a => a.asset_id === id);
@@ -160,7 +215,8 @@ export function sourcePreflight(context: Context) {
         if (digest && referenceHashes.has(digest)) throw new Error('reference image cannot be used as implementation asset source');
         if (bytes && (!source.sha256 || source.sha256 !== digest)) throw new Error('missing or mismatched source SHA-256');
         if (bytes) row.source_status = 'LOCAL';
-        const type = bytes && contentType(bytes, source.path!, source.kind);
+        const type = bytes && ((source.status === 'LOCAL' && localFontType(bytes, source.path!, source.kind)) ||
+          contentType(bytes, source.path!, source.kind));
         sources.push({ asset, file, bytes, type, referenceHashes });
       } catch (error) {
         if (row.source_status === 'LOCAL' || row.source_status === 'DOWNLOADABLE') row.source_status = 'ERROR';
@@ -171,7 +227,7 @@ export function sourcePreflight(context: Context) {
     report.blocking_reasons.push((error as Error).message);
   }
   if (report.blocking_reasons.length) report.status = 'BLOCKED';
-  save(resolve(resources, 'intake/asset-source-preflight.json'), report);
+  if (persist) save(resolve(resources, 'intake/asset-source-preflight.json'), report);
   return { report, sources };
 }
 
@@ -248,7 +304,7 @@ function readManifestWithSources(path: string, sources: Sources) {
   return manifest;
 }
 
-function recordSources(context: Context, sources: Sources) {
+function recordSources(context: Context, sources: Sources, persist = true) {
   const { resources, contract } = context;
   const project = contract.repository.path;
   const stateRoot = resolve(resources, '../../..');
@@ -271,7 +327,7 @@ function recordSources(context: Context, sources: Sources) {
   const indexFile = indexPath(stateRoot, projectId);
   const record = { task_id: contract.task_id, manifest_sha256: hash(readFileSync(resolve(resources, manifestName))),
     assets: rows, index: indexFile, index_sha256: '', evidence: [] as string[] };
-  save(evidence, record);
+  if (persist) save(evidence, record);
   return record;
 }
 
