@@ -160,3 +160,13 @@ kepler-loop report-finalize TASK_ID --round N --agent AGENT_ID
 Use an absolute evidence path or one relative to task Resources. Fill in the report template before checking and use registered paths for command logs and result references. Finalization records the report digest and workspace snapshot. Controller-owned leases require the Controller to pass the complete inbox JSON with `--message` when granting or releasing a lease. Send the finalized report path and digest in `LEASE_DONE`.
 
 If a command returns `FIX_REPORT_IN_CURRENT_SESSION`, fix the indicated field or file and finalize again before requesting release. Register changed evidence again and increase the report revision if the previous submission was finalized.
+
+### Figma-to-Unity bindings
+
+Run `kepler-loop binding-checklist TASK` after Intake approval. Planner maps each required `usage_id` in a sibling `*.bindings.json`, sets `binding_map_path` in the plan and registers both files as log evidence. Bindings can share a prefab and locator across multiple checklist occurrences. Intake must identify repeated occurrences with distinct IDs when their legacy metadata is identical.
+
+The Controller pins the mapping and checklist on PLAN approval. If a revised mapping supersedes an issued Implementer assignment, stop the old native session, release its lease and run `kepler-loop requeue-binding-writer TASK --round ROUND --session SESSION`. Run `handoff-check` to generate the replacement dispatch.
+
+Implementer runs `kepler-loop source-audit TASK --round ROUND` during the lease and registers its evidence. `source-audit --diagnose` is read-only. For runtime receivers, use the [approved Play Mode runner protocol](tools/unity/README.md) before auditing. Nested prefabs and variants that cannot be resolved from local YAML block serialized verification. The Integrator verifies the reviewed candidate. Changes to a mapped candidate's checkout require fresh verification and QA.
+
+Partitioned Visual QA cases go in the approved contract. Static regions use declared masks. Dynamic regions can use a Controller-registered fixture capture or report their diff without gating the case. Whole-image scoring still runs, and legacy cases keep their original threshold.
