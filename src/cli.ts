@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 import { evaluateReadiness, figmaResourceManifestSchema, assetUsageManifestSchema, taskContractSchema, taskIdSchema, leaseReadySchema, leaseGrantedSchema, leaseDoneSchema } from './validation/schemas.js';
 import { effectiveTargetPaths, fetchSources, resolveSelectedSource, sourcePreflight } from './resources/asset-source.js';
 import { resolveFigmaResources } from './resources/figma-resolver.js';
-import { createTask, getTask, transitionTask } from './state/state-machine.js';
+import { createTask, getTask, transitionTask, transitionTaskInTransaction } from './state/state-machine.js';
 import { appendEvent } from './state/events.js';
 import { checkDatabaseWrite, explainDatabaseError, openDatabase } from './state/database.js';
 import { dispatch, recordKeplerSessions } from './orchestration/scheduler.js';
@@ -13,14 +13,14 @@ import { addReportEvidence, checkReport, finalizeReport, initReport, reportProto
 import { type ReportRun, collectReports, calculateVerdict, writeEvidenceManifest } from './orchestration/verdict.js';
 import { approveContract, assertNoAgentLocks, contractFor, reviewBatch, verifyIntegration } from './orchestration/finalize.js';
 import { recover } from './orchestration/recovery.js';
-import { auditBindings, diagnoseBindings, assertHandoffCollect, assertHandoffSlot, checkHandoff, enableStagedWorkflow, failedImplementationForRepair, handoffLaunch, handoffStatus, isStagedWorkflow, qaBasis, refreshPreparedSources } from './orchestration/handoff.js';
+import { auditBindings, diagnoseBindings, assertHandoffCollect, assertHandoffSlot, checkHandoff, enableStagedWorkflow, failedImplementationForRepair, handoffLaunch, handoffStatus, isStagedWorkflow, qaBasis, recordHandoffRelease, refreshPreparedSources } from './orchestration/handoff.js';
 import { makeAdapter } from './adapters/kepler.js';
-import { controllerCommand, controllerLeaseInstructions, installReportProtocol, writeControllerBootstrap } from './orchestration/controller-session.js';
+import { controllerCommand, controllerLeaseInstructions, installReportProtocol, refreshControllerOrchestration, writeControllerBootstrap } from './orchestration/controller-session.js';
 import type { AgentRole } from './domain/types.js';
 import { currentHead, discoverWorkspace, gitRead } from './workspace/discovery.js';
 import { assertWorkspace, guardTaskWorkspace, storeWorkspace } from './workspace/guard.js';
 import { acquireWorkspaceLock, assertLockAvailable, getWorkspaceLock, lockModeFor, releaseWorkspaceLock } from './workspace/locks.js';
-import { recordWorkspaceEvidence } from './workspace/evidence.js';
+import { digestFile, recordWorkspaceEvidence } from './workspace/evidence.js';
 import { buildAssetIndex, indexPath, loadAssetIndex, projectIdFor, resolveAsset, recordNodeMapping, validateAssetProvenance, importAssetThroughGate, importAssetThroughStrictGate } from './assets-resolver.js';
 import { readFileSync as readBytes } from 'node:fs';
 import { validateVisualQaCaseArtifact, visualQaBatch, visualQaGate, visualQaPreflight, visualQaRequired, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
@@ -29,7 +29,7 @@ import { buildBindingEvidence, captureRuntimeBindings, compareBindingGraphs, cre
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
 const reportCommands = ['report-init', 'evidence-add', 'report-check', 'report-finalize'];
-const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|source-preflight|source-audit|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa';
+const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|refresh-controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|source-preflight|source-audit|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -227,12 +227,13 @@ async function main() {
         const task = recovered.runs.some(run => run.lock_owner === 'controller')
           ? { ...recovered, lease_instructions: controllerLeaseInstructions(controllerCommand(stateRoot), recovered.id, reportProtocolEnabled(resolve(stateRoot, 'resources/tasks', recovered.id))) }
           : recovered;
-        if (!task.current_round || !isStagedWorkflow(db, task.id, task.current_round) || task.runs.some(run => run.role === 'integrator')) return task;
+        if (!['DISPATCHING', 'EXECUTING'].includes(task.status) || !task.runs.length) return task;
         const taskResources = resolve(stateRoot, 'resources', 'tasks', task.id);
         const saved = handoffStatus(db, task.id, task.current_round);
         try {
           const current = handoffLaunch(db, { taskId: task.id, round: task.current_round, resources: taskResources, contract: contractFor(db, taskResources, task.id) });
-          return { ...task, handoff: { ...(saved?.stage === current.stage ? saved : {}), ...current } };
+          return { ...task, handoff: { ...current, ...(saved?.stage === current.stage && current.status === 'READY' &&
+            !current.launchable.length && saved.status !== 'READY' ? saved : {}) } };
         } catch (error) {
           return { ...task, handoff: { ...saved, status: 'BLOCKED', reason: String(error) } };
         }
@@ -299,7 +300,10 @@ async function main() {
       if (diagnostic.counts.blocked || diagnostic.counts.unresolved || diagnostic.errors.length) process.exitCode = 2;
       return print(diagnostic);
     }
-    if (command === 'status') return print(staged ? { ...task, handoff: handoffStatus(db, taskId, task.current_round) } : task);
+    if (command === 'refresh-controller') {
+      return print(refreshControllerOrchestration(taskId, stateRoot, resources, isStagedWorkflow(db, taskId, task.current_round || 1)));
+    }
+    if (command === 'status') return print({ ...task, handoff: handoffStatus(db, taskId, task.current_round) });
     const agentRun = (number: number, agentId: string) => db.prepare(
       'SELECT id,agent_id,role,status,report_path,session_id,lock_owner FROM agent_runs WHERE round_id=? AND agent_id=?'
     ).get(`${taskId}-round-${number}`, agentId);
@@ -332,68 +336,64 @@ async function main() {
     }
     if (command === 'agent-unlock' || command === 'controller-unlock') {
       const controllerUnlock = command === 'controller-unlock';
-      if (!values.token) throw new Error('Provide the token from the lock grant.');
-      const lock = getWorkspaceLock(db, taskId, values.token);
+      const token = values.token;
+      if (!token) throw new Error('Provide the token from the lock grant.');
+      const lock = getWorkspaceLock(db, taskId, token);
       if (!lock) return print({ released: false });
-      const run = agentRun(lock.round, lock.agent_id);
+      const run = agentRun(lock.round, lock.agent_id) as (ReportRun & { lock_owner: string }) | undefined;
       if (controllerUnlock) {
         if (run?.lock_owner !== 'controller' || !values.session || run.session_id !== values.session ||
             lock.round !== round || lock.agent_id !== values.agent) {
           throw new Error('LEASE_SESSION_MISMATCH: lock does not belong to the recorded session and slot.');
         }
-        if (!protocol && (typeof run.report_path !== 'string' || !existsSync(run.report_path))) {
-          throw new Error('LEASE_REPORT_MISSING: waiting for the session report before releasing the lock.');
-        }
       } else if (run?.lock_owner === 'controller') {
         throw new Error('CONTROLLER_LOCK_REQUIRED: the Controller releases this slot.');
       }
-      if (protocol && lock.round > 0) {
-        const slot = slotFor(lock.round, lock.agent_id);
-        const finalized = requireFinalizedReport(db, slot, { token: values.token, workspace: guardTaskWorkspace(db, taskId, sessionPath) });
-        if (controllerUnlock) {
-          let message;
-          try { message = leaseDoneSchema.parse(JSON.parse(values.message ?? '')); }
-          catch (error) { throw new ReportRework(lock.agent_id, [{ path: 'message', code: 'LEASE_DONE_SCHEMA', message: String(error) }]); }
-          if (message.task_id !== taskId || message.round !== lock.round || message.agent_id !== lock.agent_id ||
-              message.session_id !== values.session || message.token !== values.token ||
-              message.report_path !== finalized.report_path || message.report_sha256 !== finalized.report_sha256) {
-            throw new ReportRework(lock.agent_id, [{ path: 'message', code: 'LEASE_DONE_MISMATCH', message: 'Send LEASE_DONE with the current lease and finalized report path and digest.' }]);
+      const workspace = guardTaskWorkspace(db, taskId, sessionPath);
+      let evidence: string | undefined;
+      let violation: string | undefined;
+      const released = releaseWorkspaceLock(db, taskId, token, () => {
+        if (controllerUnlock && !protocol && (!run?.report_path || !existsSync(run.report_path))) {
+          throw new Error('LEASE_REPORT_MISSING: waiting for the session report before releasing the lock.');
+        }
+        if (protocol && lock.round > 0) {
+          const slot = slotFor(lock.round, lock.agent_id);
+          const finalized = requireFinalizedReport(db, slot, { token, workspace });
+          if (controllerUnlock) {
+            let message;
+            try { message = leaseDoneSchema.parse(JSON.parse(values.message ?? '')); }
+            catch (error) { throw new ReportRework(lock.agent_id, [{ path: 'message', code: 'LEASE_DONE_SCHEMA', message: String(error) }]); }
+            if (message.task_id !== taskId || message.round !== lock.round || message.agent_id !== lock.agent_id ||
+                message.session_id !== values.session || message.token !== token ||
+                message.report_path !== finalized.report_path || message.report_sha256 !== finalized.report_sha256) {
+              throw new ReportRework(lock.agent_id, [{ path: 'message', code: 'LEASE_DONE_MISMATCH', message: 'Send LEASE_DONE with the current lease and finalized report path and digest.' }]);
+            }
           }
         }
-      }
-      let evidence: string;
-      let violation: string | undefined;
-      let captured = false;
-      try {
-        const workspace = guardTaskWorkspace(db, taskId, sessionPath);
         if (lock.mode === 'read') {
           const statusAfter = gitRead(workspace.path, 'status', '--porcelain=v1');
           const headAfter = currentHead(workspace.path);
           if (statusAfter !== lock.status_before || headAfter !== lock.head_before) {
             violation = `Read-only agent changed checkout: ${lock.agent_id}`;
-            if (!['BLOCKED', 'FAILED', 'DONE', 'CANCELLED'].includes(task.status)) {
-              transitionTask(db, taskId, 'BLOCKED', 'ROLE_VIOLATION', 'controller');
+            if (!['BLOCKED', 'FAILED', 'DONE', 'CANCELLED'].includes(getTask(db, taskId)!.status)) {
+              transitionTaskInTransaction(db, taskId, 'BLOCKED', 'ROLE_VIOLATION', 'controller');
             }
           }
         }
         const contractPath = resolve(intake, 'task-contract.json');
         const contract = existsSync(contractPath) ? taskContractSchema.safeParse(json(contractPath)) : undefined;
         const directory = resolve(resources, 'evidence', `round-${String(lock.round).padStart(3, '0')}`);
-        const integrator = db.prepare("SELECT report_path FROM agent_runs WHERE round_id=? AND agent_id=? AND role='integrator'")
-          .get(`${taskId}-round-${lock.round}`, lock.agent_id);
-        const stagedRun = lock.round && stagedRound(lock.round) ? db.prepare(
-          'SELECT role,report_path FROM agent_runs WHERE round_id=? AND agent_id=?'
-        ).get(`${taskId}-round-${lock.round}`, lock.agent_id) : undefined;
-        const path = protocol && lock.round > 0 ? run?.report_path : integrator?.report_path ?? stagedRun?.report_path;
-        const report = typeof path === 'string' ? path : undefined;
-        const basis = stagedRun?.role === 'tester' || stagedRun?.role === 'reviewer'
+        const report = run?.report_path;
+        const basis = !violation && stagedRound(lock.round) && (run?.role === 'tester' || run?.role === 'reviewer')
           ? qaBasis(db, handoffContext(lock.round)) : undefined;
-        evidence = recordWorkspaceEvidence(workspace, lock.mode, directory, lock.agent_id, contract?.data ? effectiveTargetPaths(resources, contract.data) : [], lock.head_before, report, basis);
-        captured = true;
-      } finally {
-        if (captured || (!controllerUnlock && (!protocol || lock.round === 0))) releaseWorkspaceLock(db, taskId, values.token);
-      }
-      return print({ released: true, evidence, ...(violation ? { violation } : {}) });
+        evidence = recordWorkspaceEvidence(workspace, lock.mode, directory, lock.agent_id,
+          contract?.data ? effectiveTargetPaths(resources, contract.data) : [], lock.head_before, report, basis, !!run);
+        if (run) {
+          const sha = !violation && report && existsSync(report) ? digestFile(report) : null;
+          recordHandoffRelease(db, { taskId, round: lock.round, resources }, run, sha);
+        }
+      });
+      return print({ released, evidence, ...(violation ? { violation } : {}) });
     }
     const workspace = guardTaskWorkspace(db, taskId, sessionPath);
     if (command === 'storage-check') {
@@ -410,7 +410,8 @@ async function main() {
         throw new Error('Agent is not in an active task phase.');
       }
       const run = ba ? undefined : agentRun(round, agentId);
-      if (!ba && run?.status !== 'PREPARED' && run?.status !== 'RUNNING') throw new Error('No active run for this agent.');
+      const check = ba ? undefined : () => assertHandoffSlot(db, handoffContext(round), agentId,
+        command !== 'workspace-check', controllerLock ? values.session : undefined);
       const role = ba ? 'ba' : run?.role;
       if (typeof role !== 'string') throw new Error('No active run for this agent.');
       if (controllerLock) {
@@ -436,9 +437,6 @@ async function main() {
       }
       const request = { taskId, round: ba ? 0 : round, agentId, mode: lockModeFor(role, values.unity), sessionPath,
         requestId: controllerLock ? values.request!.toLowerCase() : undefined };
-      const check = !ba && stagedRound(round)
-        ? () => assertHandoffSlot(db, handoffContext(round), agentId, command !== 'workspace-check')
-        : undefined;
       if (command === 'workspace-check') {
         check?.();
         assertLockAvailable(db, workspace.path, request);
@@ -507,23 +505,10 @@ async function main() {
       return print(result);
     }
     const prepare = async (number: number, roster: AgentRole[], instruction?: string) => {
-      const contract = roster.includes('integrator') || !stagedRound(number) ? undefined : handoffContext(number).contract;
+      const contract = roster.includes('integrator') ? undefined : handoffContext(number).contract;
       const controllerLocks = adapterName === 'manual' && isStagedWorkflow(db, taskId, number);
-      if (contract && visualQaRequired(contract, resources)) {
-        const launch = handoffLaunch(db, { taskId, round: number, resources, contract });
-        const stagedTester = isStagedWorkflow(db, taskId, number);
-        const startsTester = (stagedTester && launch.launchable.some(agent =>
-          db.prepare('SELECT 1 FROM agent_runs WHERE round_id=? AND agent_id=? AND role=\'tester\'').get(`${taskId}-round-${number}`, agent))) ||
-          (!stagedTester && roster.includes('tester'));
-        if (startsTester) {
-          const qa = validateVisualQaCaseArtifact(contract, resources, true);
-          if (qa.reasons.length) throw new Error(`Cannot start Tester: ${qa.reasons.join(' ')}`);
-        }
-      }
       const batch = await dispatch(db, adapter!, taskId, number, roster, resources, sessionPath, controllerCommand(stateRoot), instruction, contract, controllerLocks);
-      const manifest = resolve(resources, 'manual', taskId, `round-${number}`, batch.stage
-        ? `kepler-dispatch-${batch.stage.toLowerCase()}.json` : 'kepler-dispatch.json');
-      return { ...batch, adapter: adapterName, manifest: adapterName === 'manual' && existsSync(manifest) ? manifest : undefined,
+      return { ...batch, adapter: adapterName,
         ...(batch.runs.some(run => run.lock_owner === 'controller')
           ? { lease_instructions: controllerLeaseInstructions(controllerCommand(stateRoot), taskId, protocol) } : {}),
       };
@@ -537,15 +522,9 @@ async function main() {
       return print(result);
     }
     if (command === 'handoff-check') {
-      if (!stagedRound(round)) throw new Error('Handoff checks apply to staged execution rounds only.');
-      if (protocol && !db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? LIMIT 1').get(taskId)) {
-        const view = handoffLaunch(db, handoffContext(round));
-        const agent = view.launchable[0];
-        const run = agent && agentRun(round, agent);
-        if (run && ['PLAN', 'IMPLEMENT'].includes(view.stage) && run.session_id &&
-            typeof run.report_path === 'string' && existsSync(run.report_path)) {
-          requireFinalizedReport(db, slotFor(round, agent));
-        }
+      if (task.status === 'INTEGRATING') throw new Error('Use integrate or verify for the Integrator slot.');
+      if (task.current_round === round && ['READY', 'REPAIRING'].includes(task.status)) {
+        return print(await prepare(round, []));
       }
       let result = checkHandoff(db, handoffContext(round));
       if (result.stage === 'IMPLEMENT' && result.reason?.startsWith('Run source-preflight')) {
@@ -553,19 +532,19 @@ async function main() {
         if (fetched.status === 'BLOCKED') {
           const blocked = { ...result, reason: fetched.blocking_reasons.join(' ') };
           appendEvent(db, taskId, 'HANDOFF_STATUS', { round, ...blocked });
-          return print(blocked);
+          return print({ ...blocked, launchable: [] });
         }
         result = checkHandoff(db, handoffContext(round));
       }
       if (result.status === 'READY' && result.stage !== 'COLLECT') {
         const batch = await prepare(round, []);
-        return print({ ...batch, ...result });
+        return print(batch);
       }
-      return print(result);
+      return print({ ...result, launchable: [] });
     }
     if (command === 'dispatch') {
       const context = handoffContext(round);
-      if (!stagedRound(round)) {
+      if (round === task.current_round + 1 && ['READY', 'REPAIRING'].includes(task.status) && !stagedRound(round)) {
         const { report } = sourcePreflight(context);
         if (report.status === 'BLOCKED' || report.assets.length) enableStagedWorkflow(db, taskId, round);
       }
@@ -577,7 +556,7 @@ async function main() {
       if (!entries || typeof entries !== 'object' || Array.isArray(entries) ||
           Object.values(entries).some(id => typeof id !== 'string')) throw new Error('Expected an agent-to-session JSON object.');
       return print({ round, runs: recordKeplerSessions(db, taskId, round, entries as Record<string, string>,
-        stagedRound(round) ? handoffContext(round) : undefined) });
+        resources, () => handoffContext(round).contract) });
     }
     if (command === 'collect' || command === 'verdict') {
       if (['BLOCKED', 'FAILED'].includes(task.status)) return print({ task });

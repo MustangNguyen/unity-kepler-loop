@@ -76,7 +76,11 @@ export function calculateVerdict(reports: AgentReport[], requiredAgents = report
 export function readRunReport(run: ReportRun, taskId: string, round: number, resourcesDir: string) {
   if (!run.session_id) throw new Error(`Agent session is not confirmed: ${run.agent_id}`);
   let input: unknown;
-  try { input = JSON.parse(readFileSync(resourceFile(resourcesDir, run.report_path).physical, 'utf8')); }
+  let raw: Buffer;
+  try {
+    raw = readFileSync(resourceFile(resourcesDir, run.report_path).physical);
+    input = JSON.parse(raw.toString('utf8'));
+  }
   catch { throw new Error(`Missing or invalid report: ${run.report_path}`); }
   const report = validateAgentReport(input, { taskId, round, agentId: run.agent_id, resourcesDir });
   if (report.role !== run.role) throw new Error(`Report role does not match the run: ${run.agent_id}`);
@@ -89,7 +93,7 @@ export function readRunReport(run: ReportRun, taskId: string, round: number, res
   const evidence = evidenceFor(report, resourcesDir);
   const revision = report.revision ?? 1;
   const digest = sha256(JSON.stringify({ report, evidence }));
-  return { report, evidence, revision, digest };
+  return { report, evidence, revision, digest, reportSha: sha256(raw) };
 }
 
 export function collectReports(db: DatabaseSync, taskId: string, round: number, resourcesDir = 'resources', check?: () => void): AgentReport[] {

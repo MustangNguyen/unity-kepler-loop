@@ -1,4 +1,5 @@
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportProtocolEnabled } from './report-protocol.js';
@@ -31,6 +32,38 @@ export function installReportProtocol(resources: string) {
   writeFileSync(resolve(directory, 'report-protocol-v1'), '1\n', { flag: 'wx' });
 }
 
+function orchestrationSteps(taskId: string, root: string, resources: string, staged: boolean, protocol: boolean, step: number) {
+  const cli = controllerCommand(root);
+  const receipt = resolve(resources, 'session-receipt-round-<round>.json');
+  const command = (name: string, args = '') => `\`${cli} ${name} ${taskId}${args}\``;
+  const handoff = command('handoff-check', ' --round <round> --adapter manual');
+  return `${step}. Start the first execution round with ${command('dispatch', ' --round 1 --adapter manual')}. This round uses the ${staged ? 'staged' : 'legacy'} workflow recorded by the CLI. Read the returned launchable list and manifest.
+${step + 1}. For each launchable slot run ${command('workspace-check', ' --round <round> --agent <agent-id>')}. Use session_list to match the task, round, action title and exact checkout. If a native session already matches, use its ID. If none exists, call session_start in that checkout with the action title and prompt. If the match is ambiguous, stop with the conflicting details and leave leases intact.
+${step + 2}. As soon as Kepler returns the native ID, write the slot-to-ID mapping to ${receipt}. Replace <round> with the round number. Run ${command('record-sessions', ' --round <round>')} and confirm the ID in runs before handling its lease messages. The receipt can contain just that slot or be cumulative. For agent-owned locks, have the agent retry after registration if it sees HANDOFF_WAITING.
+   ${controllerLeaseInstructions(cli, taskId, protocol)}
+${step + 3}. After each execution or repair report and release, including Tester release, run ${handoff}. Start the next slot using the fresh launchable list. On WAITING, REWORK or BLOCKED, report the reason and resolve it with the same slot and native session. When the CLI returns READY/COLLECT, run ${command('collect', ' --round <round>')}. For FAIL with task still REVIEWING, run ${command('repair', ' --round <round> --adapter manual')} and repeat the same flow. Surface the reason if BLOCKED or FAILED.
+${step + 4}. For PASS, run ${command('integrate', ' --adapter manual')}. Reconcile or start the single Integrator and record its native ID. After its report and release, run ${command('verify')}. Report the actual status and links to its report and evidence manifest.
+${step + 5}. On restart run ${command('recover')}. Reconcile the saved round, roster, native IDs and leases with Kepler. For a matching session started before its receipt was saved, record its existing ID. If an older Planner already reported PASS, verify its identity, report and release, then record its existing ID and run ${handoff}. If the release cannot be bound to that report, resume the same session for a fresh lease and verified release when supported. With ambiguous identity or unavailable resume, report the blocker and leave the lease and roster intact. Use ${handoff} to recreate a missing manifest. In REVIEWING repeat collection to read the verdict. In INTEGRATING reconcile the Integrator or run verify after its report and release.`;
+}
+
+export function refreshControllerOrchestration(taskId: string, root: string, resources: string, staged: boolean) {
+  const prompt = resolve(resources, 'controller.md');
+  const existing = readFileSync(prompt, 'utf8');
+  const section = /^([0-9]+)\. Start the (?:first )?execution round with.*\r?\n[\s\S]*?^[0-9]+\. On restart.*$/m;
+  const match = section.exec(existing);
+  if (!match) throw new Error(`Cannot locate the orchestration steps in ${prompt}.`);
+  const steps = orchestrationSteps(taskId, root, resources, staged, reportProtocolEnabled(resources), Number(match[1]));
+  const start = match.index;
+  const updated = existing.slice(0, start) + steps.replaceAll('\n', existing.includes('\r\n') ? '\r\n' : '\n') +
+    existing.slice(start + match[0].length);
+  if (updated !== existing) {
+    const temp = `${prompt}.${randomUUID()}.tmp`;
+    writeFileSync(temp, updated);
+    renameSync(temp, prompt);
+  }
+  return { task_id: taskId, controller_prompt: prompt, workflow: staged ? 'staged' : 'legacy', updated: updated !== existing };
+}
+
 export function writeControllerBootstrap(taskId: string, root: string, resources: string, ui: boolean, workspace: Workspace, staged = false) {
   const workflow = resolve(resources, 'workflow');
   const protocol = reportProtocolEnabled(resources);
@@ -46,8 +79,6 @@ export function writeControllerBootstrap(taskId: string, root: string, resources
   const planSchema = resolve(workflow, 'implementation-plan.schema.json');
   const prompt = resolve(resources, 'controller.md');
   const manifest = resolve(resources, 'task-resources.json');
-  const dispatch = resolve(resources, 'manual', taskId, 'round-1', staged ? 'kepler-dispatch-plan.json' : 'kepler-dispatch.json');
-  const receipt = resolve(resources, 'session-receipt-round-<round>.json');
   const cli = controllerCommand(root);
 
   copyFileSync(resolve(packageRoot, staged ? 'workflows/ui-figma-staged.yaml' : 'workflows/ui-figma.yaml'), workflowPath);
@@ -67,12 +98,6 @@ export function writeControllerBootstrap(taskId: string, root: string, resources
   }, null, 2));
   writeFileSync(contract, JSON.stringify({ task_id: taskId, status: 'PENDING' }, null, 2));
   writeFileSync(figmaManifest, JSON.stringify({ schema_version: 2, references: [], assets: [], task_id: taskId, status: ui ? 'PENDING' : 'NOT_REQUIRED', mcp_server: null, figma_files: [], frames: [], nodes: [], resources: [], candidates: [] }, null, 2));
-  const launchOrder = staged
-    ? 'For execution and repair, launch only actions listed under launchable in the CLI response and authorized by workspace-check. Treat actions already assigned a native session ID as existing sessions. In QA, let Tester finish and release its lease before Reviewer starts. Use the current QA manifest for both. Never start a later stage from a previously read manifest.'
-    : 'Finish the planner before the implementer. Start validation and review only after the writer releases its lock.';
-  const handoff = staged
-    ? ` For execution and repair, record each newly started slot immediately; the receipt may contain only the newly started slots, and you may submit it repeatedly. After the Planner or Implementer report and lock release, run \`${cli} handoff-check ${taskId} --round <round> --adapter manual\`. On WAITING, wait for the relevant report or lock release. On READY/PLAN, reconcile or launch the Planner. On READY/IMPLEMENT, launch the Implementer from the returned manifest and repeat this check after its handoff. On READY/QA, launch the QA slots in the returned manifest and proceed to collection after their reports and lock releases. If dispatch already opened only QA slots, wait for their reports and lock releases before collecting. On READY/COLLECT, proceed to collection. On REWORK or BLOCKED, surface the named issue and keep later slots closed. When it is resolved, continue the same slot using its existing native session; resume or restart that session only through a supported operation. If it cannot continue, ask for help. The agent must submit a higher report revision after rework. Integrator does not use staged handoff checks.`
-    : '';
   const intakeSteps = staged ? `2. Start one dedicated BA session in the attached checkout. BA owns ${clarification}, ${requirement} and the requirement portion of ${contract}. BA must close scope from the ticket, images and links. For an existing popup merge, preserve current behavior and data sources by default. Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to ${clarification}, wait for user answers, record each answer with source \"user\", then update the log before returning READY. Never return NEEDS_CLARIFICATION with an empty questions array. A READY requirement contract does not require resolved Figma links yet.
 3. If the requirement marks design_reference.required=true, start Resource Resolver to fill ${figmaManifest} using approved Figma access. Ticket 213's link and images are enough to begin lookup. List every required implementation asset in design_reference.assets with its node, state and field path. Resolve each to a separate approved source in manifest.assets and put QA frames in references. If multiple frames match, record candidates and ask the user to choose. If access is missing, name the resource and permission needed. Stop on BLOCKED or AMBIGUOUS. Have BA finish ${contract} using only the resolved design references, the workspace and agreed requirements, then release its lock. Run \`${cli} validate-task ${taskId} --ui\`. Stop unless the final contract passes READY.` : `2. Start one dedicated BA session in the attached checkout. Give it only the ticket, images, links, contract schema and this task's workspace metadata. BA must close scope from the ticket, images and links. For an existing popup merge, preserve current behavior and data sources by default. Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to ${clarification}, wait for user answers, record each answer with source \"user\", then update the log before returning READY. Never return NEEDS_CLARIFICATION with an empty questions array. The BA session owns ${clarification}, ${requirement}, and the requirement portion of ${contract}; it must never invent Figma URLs or node IDs and must release its BA lock after the requirement is ready.
 3. If the requirement contract says design_reference.required=true, start one Resource Resolver session after BA READY. It owns ${figmaManifest}, uses only the approved Figma MCP scope, records candidates, match methods, node IDs and revision, and returns BLOCKED or AMBIGUOUS when deterministic resolution fails. List every required implementation asset in design_reference.assets with its node, state and field path. Resolve each to a separate approved source in manifest.assets and put QA frames in references. If multiple frames match, surface candidates for user selection. It must not edit requirements or Unity code.
@@ -80,17 +105,11 @@ export function writeControllerBootstrap(taskId: string, root: string, resources
   writeFileSync(prompt, `# Unity kepler loop Controller: ${taskId}
 
 Use the current Kepler Task checkout: ${workspace.path} on ${workspace.branch}.
-This Controller session is long-lived across all rounds. Do not start or fork another Controller session when a round changes or the process restarts; resume this session and use step 9. Never create, switch, delete or relocate branches or worktrees. Run CLI commands from the actual session working directory. Do not cd to another checkout to satisfy a guard.
+This Controller session is long-lived across all rounds. Do not start or fork another Controller session when a round changes or the process restarts; resume this session and use the recovery step below. Never create, switch, delete or relocate branches or worktrees. Run CLI commands from the actual session working directory. Do not cd to another checkout to satisfy a guard.
 
 1. Inspect the active Task and available Kepler workspace tools, including task_get, task_file_attach, session_list, session_start, session_send and inbox_read. Controller orchestrates sessions and leases. Do not modify project files, open Unity, run tests or perform work assigned to an execution role.
 ${intakeSteps}
-5. Start the execution round with \`${cli} dispatch ${taskId} --round 1 --adapter manual\`. The round manifest is ${dispatch}. Preparation does not start sessions.
-6. For every execution, repair or integration batch, use the manifest returned by the command. Before each launch run \`${cli} workspace-check ${taskId} --round <round> --agent <agent-id>\`. Start native sessions only in the exact workspace. Never reuse a session from a previous round. Use only the manifest title and prompt as input. Pass repairs only through the task contract, checkout, and relevant report or evidence files. Before calling session_start, reconcile by task, round and action to avoid a duplicate, including a native session started before its ID was recorded. ${launchOrder} Actions with lock_owner=agent acquire and release their own locks.
-7. Record each launched action's real native ID in ${receipt}, replacing <round> with the number from the manifest. Run \`${cli} record-sessions ${taskId} --round <round>\`. While waiting on the native inbox, check expected report files and lock release. If a session has ended without its report or lock release, report the missing artifact or active lock. Do not invent IDs, reports, test results or evidence.${handoff}
-   ${controllerLeaseInstructions(cli, taskId, protocol)}
-8. For an execution or repair round run \`${cli} collect ${taskId} --round <round>\`. If PASS, run \`${cli} integrate ${taskId} --adapter manual\` and start the single Integrator from its manifest as in steps 5–7. For FAIL with task still REVIEWING, run \`${cli} repair ${taskId} --round <round> --adapter manual\`, start only the returned repair slots, and repeat collection. Stop and surface the exact reason for BLOCKED or FAILED.
-9. When the Integrator has completed and released its lock run \`${cli} verify ${taskId}\`. Report the actual final status and links to the integration report and evidence manifest. Do not announce DONE unless the CLI returns DONE.
-10. On restart, first run \`${cli} recover ${taskId}\` and use persisted phase, slots and session IDs.${staged ? ' In a staged execution or repair round, use the saved handoff stage to reconcile native sessions and repeat handoff-check when needed.' : ''} Resume a stopped session only via a supported Kepler operation on that same session. If the operation is unavailable or state is ambiguous, ask for help; do not start a duplicate or clear a lease. For an already collected REVIEWING round repeat collection to read the verdict. For INTEGRATING reconcile its manifest and run verify once the Integrator report and lock release are present.
+${orchestrationSteps(taskId, root, resources, staged, protocol, 5)}
 `);
   return { task_id: taskId, status: 'awaiting_kepler_start', workspace, controller_prompt: prompt, task_resources: manifest };
 }

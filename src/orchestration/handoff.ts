@@ -8,6 +8,7 @@ import { getTask } from '../state/state-machine.js';
 import { implementationPlanSchema, assetUsageManifestSchema, type TaskContract, type ImplementationPlan } from '../validation/schemas.js';
 import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
 import { contractDigest } from './finalize.js';
+import { reportProtocolEnabled, requireFinalizedReport } from './report-protocol.js';
 import { calculateVerdict, readRunReport, resourceFile, type ReportRun } from './verdict.js';
 import { validateVisualQaCaseArtifact, visualQaRequired } from '../visual-qa.js';
 import { validateUsageGraph, createBindingReport } from '../assets/usage-scanner.js';
@@ -23,7 +24,8 @@ type Receipt = {
   report_path: string; report_sha256: string; fingerprint: string;
   plan_path: string; plan_sha256: string; status: Status;
 };
-type Context = { taskId: string; round: number; resources: string; contract: TaskContract };
+type SlotContext = { taskId: string; round: number; resources: string };
+type Context = SlotContext & { contract: TaskContract };
 
 export function enableStagedWorkflow(db: DatabaseSync, taskId: string, firstRound = 1) {
   appendEvent(db, taskId, 'HANDOFF_WORKFLOW_ENABLED', { version: 1, first_round: firstRound });
@@ -34,7 +36,7 @@ export function isStagedWorkflow(db: DatabaseSync, taskId: string, round?: numbe
     AND (? IS NULL OR COALESCE(json_extract(payload,'$.first_round'),1) <= ?) LIMIT 1`).get(taskId, round ?? null, round ?? null);
 }
 
-function runs(db: DatabaseSync, { taskId, round }: Context) {
+function runs(db: DatabaseSync, { taskId, round }: SlotContext) {
   return db.prepare('SELECT id,agent_id,role,status,report_path,session_id FROM agent_runs WHERE round_id=? ORDER BY agent_id')
     .all(`${taskId}-round-${round}`) as unknown as Run[];
 }
@@ -63,7 +65,10 @@ function fingerprint(db: DatabaseSync, c: Context) {
 function sameReport(db: DatabaseSync, c: Context, accepted: Receipt) {
   try {
     const run = runs(db, { ...c, round: accepted.round }).find(item => item.agent_id === accepted.agent_id);
-    return !!run && readRunReport(run, c.taskId, accepted.round, c.resources).digest === accepted.digest;
+    const reportContext = { ...c, round: accepted.round };
+    if (!run) return false;
+    const entry = releasedReport(db, reportContext, run);
+    return entry.digest === accepted.digest && entry.reportSha === accepted.report_sha256;
   } catch { return false; }
 }
 
@@ -110,24 +115,133 @@ function stageView(db: DatabaseSync, c: Context) {
     }
     return pending;
   }
-  return { ...view, stage: qa.length ? 'QA' as const : 'COLLECT' as const, permitted: qa };
+  const basis = handoffBasis(plan, implementation);
+  return { ...view, ...qaView(db, c, qa, basis) };
 }
 
-export function handoffLaunch(db: DatabaseSync, c: Context): { stage: Stage; launchable: string[]; status?: Status; reason?: string } {
-  const view = stageView(db, c);
-  if ('reason' in view) return { stage: view.stage, launchable: [], status: 'BLOCKED' as const, reason: view.reason };
-  return { stage: view.stage, launchable: view.permitted.map(run => run.agent_id) };
+function slotHeld(db: DatabaseSync, c: SlotContext, run: Run) {
+  return !!db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? AND round=? AND agent_id=?')
+    .get(c.taskId, c.round, run.agent_id);
 }
 
-export function assertHandoffSlot(db: DatabaseSync, c: Context, agentId: string, requireSession: boolean) {
-  const task = getTask(db, c.taskId);
-  if (!task || task.current_round !== c.round || !['DISPATCHING', 'EXECUTING'].includes(task.status)) {
-    throw new Error('HANDOFF_NOT_READY: slot is not in the current execution round.');
+export function recordHandoffRelease(db: DatabaseSync, c: SlotContext, run: ReportRun, reportSha: string | null) {
+  let digest: string | undefined;
+  if (reportSha) {
+    try {
+      const entry = readRunReport(run, c.taskId, c.round, c.resources);
+      if (entry.reportSha === reportSha) digest = entry.digest;
+    }
+    catch { /* A legacy agent can release and reacquire to correct an invalid report. */ }
   }
-  const { stage, permitted } = stageView(db, c);
-  const run = permitted.find(item => item.agent_id === agentId);
-  if (!run) throw new Error(`HANDOFF_NOT_READY: ${stage} does not authorize ${agentId}; the plan or checkout proof may have changed.`);
-  if (requireSession && !run.session_id) throw new Error('HANDOFF_WAITING: Controller has not recorded this session yet.');
+  appendEvent(db, c.taskId, 'HANDOFF_RELEASE', { round: c.round, agent_id: run.agent_id,
+    session_id: run.session_id, digest: digest ?? null, report_sha256: reportSha });
+}
+
+function releasedReport(db: DatabaseSync, c: SlotContext, run: Run, basis?: string,
+  entry = readRunReport(run, c.taskId, c.round, c.resources)) {
+  if (slotHeld(db, c, run)) throw new Error(`Waiting for ${run.agent_id} to release its lease.`);
+  const path = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, `${run.agent_id}.workspace.json`);
+  if (!existsSync(path)) throw new Error(`Missing release evidence for ${run.agent_id}. Resume the same session and release a fresh lease with its report.`);
+  const proof = fileJson(c.resources, path);
+  const workspace = getTask(db, c.taskId)?.workspace;
+  const sha = entry.reportSha;
+  if (!workspace || proof.workspace?.path !== workspace.path || proof.workspace?.branch !== workspace.branch ||
+      proof.report_sha256 !== sha) {
+    throw new Error(`Release evidence for ${run.agent_id} does not match the checkout or report digest. Resume the same session and release a fresh lease with its report.`);
+  }
+  const row = db.prepare(`SELECT payload FROM events WHERE task_id=? AND event_type='HANDOFF_RELEASE'
+    AND json_extract(payload,'$.round')=? AND json_extract(payload,'$.agent_id')=? ORDER BY id DESC LIMIT 1`)
+    .get(c.taskId, c.round, run.agent_id);
+  if (row || proof.release_receipt) {
+    const release = row && JSON.parse(String(row.payload));
+    if (release?.session_id !== run.session_id || release?.digest !== entry.digest || release?.report_sha256 !== sha) {
+      throw new Error(`Report or evidence changed since ${run.agent_id} released its lease.`);
+    }
+  } else if (reportProtocolEnabled(c.resources)) {
+    requireFinalizedReport(db, { ...c, run });
+  }
+  if (basis && proof.qa_basis !== basis) throw new Error(`QA evidence for ${run.agent_id} belongs to an older handoff.`);
+  return entry;
+}
+
+function progress(db: DatabaseSync, c: SlotContext, run: Run, stage: Stage, basis?: string): Result {
+  if (!run.session_id) return { stage, status: 'READY', agent_id: run.agent_id };
+  if (slotHeld(db, c, run) || !existsSync(run.report_path)) {
+    return { stage, status: 'WAITING', agent_id: run.agent_id, reason: `Waiting for ${run.agent_id} report and lease release.` };
+  }
+  try {
+    const entry = readRunReport(run, c.taskId, c.round, c.resources);
+    if (stage === 'PLAN' || stage === 'IMPLEMENT') {
+      const { status, summary } = entry.report;
+      if (status !== 'PASS') return { stage, status: status === 'FAIL' ? 'REWORK' : 'BLOCKED', agent_id: run.agent_id, reason: summary };
+    }
+    releasedReport(db, c, run, basis, entry);
+    return { stage, status: 'READY' };
+  } catch (error) {
+    return { stage, status: 'REWORK', agent_id: run.agent_id, reason: (error as Error).message };
+  }
+}
+
+function qaView(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }, qa: Run[], basis?: string) {
+  const testers = qa.filter(run => run.role === 'tester');
+  const testerProgress = testers.map(run => progress(db, c, run, 'QA', basis)).find(result => result.agent_id);
+  const permitted = testerProgress ? testers : qa;
+  if (testerProgress && c.contract && visualQaRequired(c.contract, c.resources)) {
+    const invalid = validateVisualQaCaseArtifact(c.contract, c.resources, true).reasons;
+    if (invalid.length) {
+      const pending: Result = { stage: 'QA', status: 'BLOCKED', agent_id: testerProgress.agent_id,
+        reason: `Cannot start Tester: ${invalid.join(' ')}` };
+      return { stage: 'QA' as const, permitted: [], pending };
+    }
+  }
+  const pending = testerProgress ?? qa.filter(run => run.role === 'reviewer')
+    .map(run => progress(db, c, run, 'QA', basis)).find(result => result.agent_id);
+  return { stage: qa.length ? 'QA' as const : 'COLLECT' as const, permitted, pending };
+}
+
+function slotView(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }) {
+  const slots = runs(db, c);
+  if (slots.some(run => run.role === 'integrator')) return { stage: 'COLLECT' as const, permitted: slots };
+  if (c.contract && isStagedWorkflow(db, c.taskId, c.round)) return stageView(db, { ...c, contract: c.contract });
+  for (const run of slots.filter(run => run.role === 'planner' || run.role === 'implementer')
+    .sort((a, b) => a.role === b.role ? 0 : a.role === 'planner' ? -1 : 1)) {
+    const pending = progress(db, c, run, run.role === 'planner' ? 'PLAN' : 'IMPLEMENT');
+    if (pending.agent_id) return { stage: pending.stage, permitted: [run], pending };
+  }
+  return qaView(db, c, slots.filter(run => run.role === 'tester' || run.role === 'reviewer'));
+}
+
+export function handoffLaunch(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }): Result & { launchable: string[] } {
+  const view = slotView(db, c);
+  if ('reason' in view && typeof view.reason === 'string') return { stage: view.stage, launchable: [], status: 'BLOCKED', reason: view.reason };
+  const launchable = view.permitted.filter(run => !run.session_id && ['PREPARED', 'QUEUED'].includes(run.status)).map(run => run.agent_id);
+  let pending = 'pending' in view ? view.pending : undefined;
+  if (!pending && !launchable.length && (view.stage === 'PLAN' || view.stage === 'IMPLEMENT')) {
+    const current = view.permitted[0];
+    pending = current
+      ? { stage: view.stage, status: 'WAITING', agent_id: current.agent_id,
+        reason: `Run handoff-check after ${current.agent_id} submits its report and releases the lease.` }
+      : { stage: view.stage, status: 'BLOCKED', reason: 'The required handoff or inherited proof changed or is missing.' };
+  }
+  return {
+    ...(pending ?? { stage: view.stage, status: 'READY' }),
+    launchable,
+  };
+}
+
+export function assertHandoffSlot(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }, agentId: string, requireSession: boolean, nativeSender?: string) {
+  const task = getTask(db, c.taskId);
+  if (!task || task.current_round !== c.round || !['DISPATCHING', 'EXECUTING', 'INTEGRATING'].includes(task.status)) {
+    throw new Error(`HANDOFF_NOT_READY: ${agentId} is outside the current active round.`);
+  }
+  const view = slotView(db, c);
+  const run = view.permitted.find(item => item.agent_id === agentId);
+  if (!run || !['PREPARED', 'RUNNING'].includes(run.status)) {
+    const reason = 'reason' in view ? view.reason : 'pending' in view ? view.pending?.reason : undefined;
+    throw new Error(`HANDOFF_NOT_READY: ${view.stage} does not authorize ${agentId}. ${reason ?? 'The prior handoff or checkout proof is pending or changed.'}`);
+  }
+  if (requireSession && !run.session_id) throw new Error(`HANDOFF_WAITING: Controller has not recorded ${agentId} yet.`);
+  if (nativeSender !== undefined && nativeSender !== run.session_id) throw new Error(`LEASE_SESSION_MISMATCH: ${agentId}.`);
 }
 
 function inScope(path: string, targets: string[]) {
@@ -385,6 +499,15 @@ export function checkHandoff(db: DatabaseSync, c: Context): Result {
     if (!task || task.current_round !== c.round || !['DISPATCHING', 'EXECUTING'].includes(task.status)) {
       throw new Error('Handoff requires the current active execution round.');
     }
+    const finish = (result: Result) => {
+      saveResult(db, c, result);
+      db.exec('COMMIT');
+      return result;
+    };
+    if (!isStagedWorkflow(db, c.taskId, c.round)) {
+      const view = slotView(db, c);
+      return finish('pending' in view && view.pending ? view.pending : { stage: 'COLLECT', status: 'READY' });
+    }
     let view = stageView(db, c);
     while (view.stage === 'PLAN' || view.stage === 'IMPLEMENT') {
       const stage = view.stage;
@@ -392,17 +515,14 @@ export function checkHandoff(db: DatabaseSync, c: Context): Result {
       const stop = (status: Status, reason: string): Result => ({ stage, status, reason, agent_id: run?.agent_id });
       let result: Result | undefined;
       if (run && ['QUEUED', 'PREPARED'].includes(run.status) && !run.session_id) {
-        const ready = { stage, status: 'READY' as const };
-        saveResult(db, c, ready);
-        db.exec('COMMIT');
-        return ready;
+        return finish({ stage, status: 'READY', agent_id: run.agent_id });
       }
       if ('reason' in view) result = stop('BLOCKED', view.reason);
       else if (!run) result = stop('BLOCKED', stage === 'PLAN' && view.plan?.status === 'READY'
         ? 'The accepted plan or its report/evidence changed. Restore the accepted artifacts before continuing.'
         : `No ${stage} slot in this round and the inherited plan or checkout proof is unavailable or changed.`);
       else if (!run.session_id || !existsSync(run.report_path) ||
-          db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? LIMIT 1').get(c.taskId)) {
+          slotHeld(db, c, run)) {
         result = stop('WAITING', 'Waiting for confirmed session, report and lock release.');
       } else {
         let attempt: Receipt | undefined;
@@ -413,12 +533,10 @@ export function checkHandoff(db: DatabaseSync, c: Context): Result {
           if (verdict === 'BLOCKED') {
             const path = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, `${run.agent_id}.workspace.json`);
             if (!existsSync(path)) {
-              const blocked = stop('BLOCKED', entry.report.summary);
-              saveResult(db, c, blocked);
-              db.exec('COMMIT');
-              return blocked;
+              return finish(stop('BLOCKED', entry.report.summary));
             }
           }
+          releasedReport(db, c, run, undefined, entry);
           const proof = snapshot(db, c, run, true);
           const before = receipt(db, c, stage);
           if (before && (before.digest !== entry.digest || before.fingerprint !== proof.fingerprint) && entry.revision <= before.revision) {
@@ -446,17 +564,10 @@ export function checkHandoff(db: DatabaseSync, c: Context): Result {
           appendEvent(db, c.taskId, 'HANDOFF_RECEIPT', attempt);
         }
       }
-      if (result) {
-        saveResult(db, c, result);
-        db.exec('COMMIT');
-        return result;
-      }
+      if (result) return finish(result);
       view = stageView(db, c);
     }
-    const result = { stage: view.stage, status: 'READY' as const };
-    saveResult(db, c, result);
-    db.exec('COMMIT');
-    return result;
+    return finish('pending' in view && view.pending ? view.pending : { stage: 'COLLECT', status: 'READY' });
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
@@ -478,17 +589,24 @@ export function handoffStatus(db: DatabaseSync, taskId: string, round: number): 
 }
 
 export function qaBasis(db: DatabaseSync, c: Context) {
-  const { stage, plan, implementation } = stageView(db, c);
-  if (stage !== 'QA' || !plan || !implementation) throw new Error('HANDOFF_NOT_READY: checkout or accepted handoff changed during QA.');
+  const { plan, implementation } = roundView(db, c);
+  if (!validPlan(db, c, plan) || !validWriter(db, c, plan, implementation)) {
+    throw new Error('HANDOFF_NOT_READY: checkout or accepted handoff changed during QA.');
+  }
+  return handoffBasis(plan, implementation);
+}
+
+function handoffBasis(plan: Receipt, implementation: Receipt) {
   return createHash('sha256').update(JSON.stringify([plan, implementation])).digest('hex');
 }
 
 export function assertHandoffCollect(db: DatabaseSync, c: Context) {
   const view = stageView(db, c);
   if (view.stage !== 'QA' && view.stage !== 'COLLECT') throw new Error(`HANDOFF_NOT_READY: ${view.stage} proof is missing or checkout/report changed.`);
+  if (!view.qa.length) return;
+  const basis = qaBasis(db, c);
   for (const run of view.qa) {
-    if (!run.session_id) throw new Error(`QA session is not confirmed: ${run.agent_id}`);
-    const proof = snapshot(db, c, run, true);
-    if (proof.qa_basis !== qaBasis(db, c)) throw new Error(`QA proof for ${run.agent_id} belongs to an older handoff; rerun its checks.`);
+    releasedReport(db, c, run, basis);
+    snapshot(db, c, run, true);
   }
 }
