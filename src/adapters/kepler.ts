@@ -8,7 +8,7 @@ import { lockModeFor } from '../workspace/locks.js';
 
 export interface CreateTaskInput { title: string; objective: string; repositoryPath: string; }
 export interface ResourceInput { path: string; kind: string; }
-export interface StartActionInput { taskId: string; round: number; agentId: string; role: string; prompt: string; workspace?: Workspace; controllerCommand?: string; resourcesDir?: string; reportPath?: string; manifestStage?: string; lockOwner?: 'agent' | 'controller'; }
+export interface StartActionInput { taskId: string; round: number; agentId: string; role: string; prompt: string; workspace?: Workspace; controllerCommand?: string; resourcesDir?: string; reportPath?: string; manifestStage?: string; generation?: number; handoff?: { plan_path: string; plan_sha256: string; binding_map_path: string; binding_map_sha256?: string; checklist_sha256?: string }; lockOwner?: 'agent' | 'controller'; }
 export interface KeplerTask { id: string; title: string; status: 'created'; }
 export interface KeplerSession { id: string; status: 'prepared'|'running'|'stopped'|'failed'|'completed'; prompt?: string; }
 export interface KeplerAdapter { createTask(input: CreateTaskInput): Promise<KeplerTask>; attachResource(taskId: string, resource: ResourceInput): Promise<void>; startAction(input: StartActionInput): Promise<KeplerSession>; sendPrompt(sessionId: string, prompt: string): Promise<void>; getSession(sessionId: string): Promise<KeplerSession>; stopSession(sessionId: string): Promise<void>; resumeSession(sessionId: string): Promise<void>; restartSession(sessionId: string): Promise<void>; }
@@ -136,13 +136,14 @@ export class ManualKeplerAdapter implements KeplerAdapter {
    task_id: input.taskId, round: input.round, status: 'prepared', actions: {},
   };
   const sessions = inputs.map(action => {
-   const id = `${action.taskId}-${action.round}-${action.agentId}`;
+   const id = `${action.taskId}-${action.round}-${action.agentId}` + (action.generation ? `-rev-${action.generation}` : '');
    const prompt = agentPrompt(action);
    const promptPath = resolve(dir, `${id}.prompt.md`);
    writeFileSync(promptPath, prompt);
    manifest.actions[action.agentId] = {
     title: `Unity kepler loop ${action.role} [${id}]`, available_on: 'Tasks',
     role: action.role, prompt, prompt_path: promptPath, report_path: action.reportPath,
+    ...(action.handoff ? { handoff: action.handoff } : {}),
     workspace: action.workspace, lock: lockModeFor(action.role), lock_owner: action.lockOwner ?? 'agent',
    };
    return { id, status: 'prepared' as const, prompt };

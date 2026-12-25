@@ -5,7 +5,7 @@ import { appendEvent } from '../state/events.js';
 import { getTask, transitionTaskInTransaction } from '../state/state-machine.js';
 import type { AgentRole } from '../domain/types.js';
 import { guardTaskWorkspace } from '../workspace/guard.js';
-import { assertHandoffSlot, handoffInstruction, handoffLaunch, isStagedWorkflow } from './handoff.js';
+import { bindingDispatch, recordBindingDispatch, assertHandoffSlot, handoffInstruction, handoffLaunch, isStagedWorkflow } from './handoff.js';
 import type { TaskContract } from '../validation/schemas.js';
 import { ManualKeplerAdapter, type KeplerAdapter } from '../adapters/kepler.js';
 
@@ -29,6 +29,9 @@ function assertFreshSession(db: DatabaseSync, taskId: string, roundId: string, a
     SELECT r.number FROM agent_runs a JOIN rounds r ON r.id=a.round_id
     WHERE a.task_id=? AND a.round_id<>? AND a.session_id=? LIMIT 1
   `).get(taskId, roundId, sessionId);
+  const closed = db.prepare(`SELECT 1 FROM events WHERE task_id=? AND event_type='HANDOFF_WRITER_CLOSED'
+    AND json_extract(payload,'$.session_id')=? LIMIT 1`).get(taskId, sessionId);
+  if (closed) throw new Error(`Session for ${agentId} belongs to a closed binding assignment.`);
   if (otherRound) throw new Error(`Kepler session for ${agentId} belongs to round ${otherRound.number}. Start a fresh session for this round.`);
 }
 
@@ -86,10 +89,14 @@ export async function dispatch(db: DatabaseSync, adapter: KeplerAdapter, taskId:
     const saved = db.prepare(`SELECT json_extract(payload,'$.instruction') AS instruction FROM events
       WHERE task_id=? AND event_type='HANDOFF_ROUND_INSTRUCTION' AND json_extract(payload,'$.round')=? ORDER BY id DESC LIMIT 1`).get(taskId, round);
     return runsFor(db, roundId).filter(run => handoff.launchable.includes(run.agent_id)).map(run => ({
-      taskId, round, agentId: run.agent_id, role: run.role, prompt: staged
+      taskId, round, agentId: run.agent_id, role: run.role,
+      generation: Number(db.prepare(`SELECT count(*) AS count FROM events WHERE task_id=? AND event_type='HANDOFF_WRITER_CLOSED'
+        AND json_extract(payload,'$.round')=? AND json_extract(payload,'$.agent_id')=?`).get(taskId, round, run.agent_id)?.count ?? 0),
+      prompt: staged
         ? [instruction ?? saved?.instruction, handoffInstruction(db, { ...context, contract }, run)].filter(Boolean).join(' ')
         : String(instruction ?? saved?.instruction ?? 'Execute assigned role.'),
       resourcesDir, reportPath: run.report_path, workspace, controllerCommand,
+      handoff: staged ? bindingDispatch(db, { ...context, contract }, run.role) : undefined,
       manifestStage: staged ? handoff.stage.toLowerCase() : undefined, lockOwner: run.lock_owner, status: run.status,
     }));
   };
@@ -99,6 +106,7 @@ export async function dispatch(db: DatabaseSync, adapter: KeplerAdapter, taskId:
       const pending = actions();
       adapter.prepareActions(pending);
       for (const action of pending) {
+        if (action.handoff) recordBindingDispatch(db, context, action.agentId, action.handoff);
         db.prepare("UPDATE agent_runs SET status='PREPARED',updated_at=? WHERE round_id=? AND agent_id=? AND status='QUEUED'")
           .run(new Date().toISOString(), roundId, action.agentId);
       }
@@ -113,6 +121,7 @@ export async function dispatch(db: DatabaseSync, adapter: KeplerAdapter, taskId:
       const session = await adapter.startAction(action);
       write(db, () => {
         assertFreshSession(db, taskId, roundId, action.agentId, session.id);
+        if (action.handoff) recordBindingDispatch(db, context, action.agentId, action.handoff);
         db.prepare("UPDATE agent_runs SET status='RUNNING',session_id=?,updated_at=? WHERE round_id=? AND agent_id=? AND status='QUEUED'")
           .run(session.id, new Date().toISOString(), roundId, action.agentId);
         if (getTask(db, taskId)?.status === 'DISPATCHING') {

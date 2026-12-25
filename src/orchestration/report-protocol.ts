@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { agentReportSchema, implementationPlanSchema, reportEvidenceSchema, type AgentReport } from '../validation/schemas.js';
 import { calculateVerdict, resourceFile, type ReportRun } from './verdict.js';
 import { contractDigest, contractFor } from './finalize.js';
-import { isStagedWorkflow, qaBasis, validateStagedReport } from './handoff.js';
+import { assertIntegrationBindings, isStagedWorkflow, qaBasis, validateStagedReport } from './handoff.js';
 import { digestFile, recordWorkspaceEvidence, workspaceFingerprint } from '../workspace/evidence.js';
 import type { Workspace } from '../workspace/discovery.js';
 import type { LockMode } from '../workspace/locks.js';
@@ -223,13 +223,16 @@ export function checkReport(db: DatabaseSync, slot: Slot) {
       if (!item.report) continue;
       registered(item.report, 'evidence', 'log');
       const result = readJson(evidenceFile(slot, item.report, 'evidence').physical) as VisualQaResult;
-      if (result.schema_version !== 1 || result.task_id !== taskId || result.case_id !== item.case_id) {
+      if (![1, 2].includes(result.schema_version) || result.task_id !== taskId || result.case_id !== item.case_id) {
         fail(slot, 'evidence', 'VISUAL_QA_INVALID', `Use the visual QA report for ${taskId} / ${item.case_id}.`);
       }
-      for (const path of [result.outputs.diff_image!, result.outputs.heatmap!]) evidenceFile(slot, path, 'evidence');
+      for (const path of [result.outputs.diff_image!, result.outputs.heatmap!, ...Object.keys(result.output_sha256 ?? {})]) {
+        evidenceFile(slot, path, 'evidence');
+      }
     }
   }
   if (run.role === 'integrator' && report.status === 'PASS') {
+    const mapped = assertIntegrationBindings(db, { taskId, round, resources, contract });
     for (const criterion of contract.acceptance_criteria.filter(item => item.required)) {
       const results = report.acceptance_results?.filter(item => item.id === criterion.id);
       if (results?.length !== 1 || results[0].status !== 'PASS') {
@@ -237,6 +240,7 @@ export function checkReport(db: DatabaseSync, slot: Slot) {
       }
     }
     for (const required of contract.validation_commands) {
+      if (mapped?.runtime && required.name === 'runtime-binding-capture') continue;
       const checks = report.commands.filter(item => item.command === required.command);
       if (!checks.length || checks.some(item => item.exit_code !== 0 || item.duration_ms > required.timeout_seconds * 1000)) {
         fail(slot, 'commands', 'COMMAND_REQUIRED', `Run the approved command within its timeout: ${required.command}`);

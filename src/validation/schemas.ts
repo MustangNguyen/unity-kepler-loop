@@ -35,12 +35,17 @@ const designHintsSchema = z.strictObject({
   reference_images: z.array(nonempty),
 });
 
+const usageIdentityFields = {
+  usage_id: nonempty.optional(), occurrence_id: nonempty.optional(),
+};
+
 export const expectedUsageSchema = z.strictObject({
+  ...usageIdentityFields,
   state: nonempty, field_path: nonempty, prefab: nonempty.optional(), scene: nonempty.optional(),
   game_object_path: nonempty.optional(), component: nonempty.optional(),
 });
 const implementationAsset = z.strictObject({
-  asset_id: nonempty, figma_node_id: nonempty, expected_usage: z.array(expectedUsageSchema).min(1),
+  asset_id: nonempty, figma_node_id: nonempty, expected_usage: z.array(expectedUsageSchema),
   required: z.boolean().optional(),
 });
 export const designReferenceSchema = z.strictObject({
@@ -49,8 +54,20 @@ export const designReferenceSchema = z.strictObject({
   assets: z.array(implementationAsset).optional(),
 });
 
-const visualQaCaseSchema = z.strictObject({
-  case_id: nonempty,
+const visualBbox = z.tuple([z.number().int().nonnegative(), z.number().int().nonnegative(), positive, positive]);
+const visualSimilarity = z.number().min(0).max(1);
+const visualRegionId = z.string().regex(/^[a-zA-Z0-9_-]+$/);
+const visualRegion = {
+  id: visualRegionId, bbox: visualBbox,
+};
+const visualAssetRegion = z.strictObject({
+  figma_node_id: nonempty, bbox: visualBbox, required_asset_id: nonempty,
+  min_similarity: visualSimilarity, required: z.boolean().optional(),
+  usage_id: nonempty.optional(), binding_id: nonempty.optional(), state: nonempty.optional(),
+}).refine(region => !region.binding_id || !!region.state, 'A binding_id requires state.');
+
+export const visualQaCaseSchema = z.strictObject({
+  case_id: nonempty.refine(id => id !== '.' && id !== '..' && !/[\\/\u0000]/.test(id), 'Expected a single path segment.'),
   figma_file_key: nonempty,
   figma_revision: nonempty,
   figma_node_id: nonempty,
@@ -61,6 +78,21 @@ const visualQaCaseSchema = z.strictObject({
   required: z.boolean(),
   unity_scene: nonempty.optional(),
   capture_mode: nonempty.optional(),
+  asset_regions: z.array(visualAssetRegion).optional(),
+  regions: z.strictObject({
+    reference_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    whole_image_required: z.boolean(),
+    static: z.array(z.strictObject({
+      ...visualRegion, min_similarity: visualSimilarity, masks: z.array(visualBbox).optional(),
+    })),
+    dynamic: z.array(z.discriminatedUnion('strategy', [
+      z.strictObject({ ...visualRegion, strategy: z.literal('report_only'), reason: nonempty }),
+      z.strictObject({
+        ...visualRegion, strategy: z.literal('fixture'), fixture: nonempty, state: nonempty,
+        min_similarity: visualSimilarity,
+      }),
+    ])),
+  }).optional(),
 });
 const visualQaSchema = z.strictObject({ cases: z.array(visualQaCaseSchema) });
 
@@ -163,6 +195,7 @@ const assetPlanEntrySchema = z.strictObject({
   usage_policy: z.enum(['IMPLEMENTATION_REQUIRED','IMPLEMENTATION_OPTIONAL','REFERENCE_ONLY','CONTENT_PLACEHOLDER','EXTERNAL_RUNTIME_ASSET','FORBIDDEN_RUNTIME']),
   project_path: nonempty.nullable().optional(),
   runtime_target: nonempty.nullable().optional(),
+  behavior_check_id: nonempty.optional(),
   required: z.boolean(),
   replacement: z.strictObject({ kind: nonempty, path: nonempty }).nullable().optional(),
 });
@@ -196,6 +229,7 @@ export const taskContractSchema = z.strictObject({
     target: nonempty.optional(),
     bindings: z.array(z.strictObject({
       asset_id: nonempty,
+      ...usageIdentityFields,
       field_path: nonempty,
       expected_asset_id: nonempty.optional(),
       expected_path: nonempty.optional(),
@@ -233,6 +267,46 @@ const planCheckSchema = z.strictObject({
   reason: nonempty.optional(),
 });
 
+const bindingTargetPathSchema = nonempty.regex(/^Assets\/(?:[^/\\]+\/)*[^/\\]+\.(?:prefab|unity)$/)
+  .refine(path => path.split('/').every(part => part !== '.' && part !== '..'));
+
+export const bindingLocatorSchema = z.strictObject({
+  game_object_path: nonempty,
+  game_object_file_id: z.string().regex(/^-?\d+$/).optional(),
+  component: nonempty,
+  component_file_id: z.string().regex(/^-?\d+$/).optional(),
+  component_index: z.number().int().nonnegative().optional(),
+  field: nonempty.regex(/^[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*(?:\[\d+\])?)*$/),
+});
+
+const bindingPlanStepSchema = z.strictObject({ step: nonempty, self_check_id: nonempty });
+export const bindingStateCheckSchema = z.strictObject({
+  id: nonempty, state: nonempty, case_id: nonempty, actions: z.array(nonempty).min(1),
+  ready_when: nonempty, fixture: nonempty.optional(),
+});
+export const bindingMapSchema = z.strictObject({
+  schema_version: z.literal(1), task_id: taskIdSchema, round: positive,
+  usages: z.array(z.strictObject({ usage_id: nonempty, binding_id: nonempty, state_check_id: nonempty.optional() })),
+  bindings: z.array(z.strictObject({
+    id: nonempty, asset_id: nonempty,
+    target: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('existing'), path: bindingTargetPathSchema }),
+      z.strictObject({ kind: z.literal('create'), path: bindingTargetPathSchema, creation: bindingPlanStepSchema }),
+    ]),
+    expected_sprite: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('main_sprite') }),
+      z.strictObject({ kind: z.literal('named_sprite'), name: nonempty }),
+    ]),
+    verification: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('serialized'), locator: bindingLocatorSchema, edit: bindingPlanStepSchema.optional() }),
+      z.strictObject({ kind: z.literal('runtime'), source: bindingLocatorSchema, destination: bindingLocatorSchema, edit: bindingPlanStepSchema.optional() }),
+    ]),
+    state_checks: z.array(bindingStateCheckSchema),
+  })),
+});
+export type BindingMap = z.infer<typeof bindingMapSchema>;
+export type BindingLocator = z.infer<typeof bindingLocatorSchema>;
+
 export const implementationPlanSchema = z.strictObject({
   schema_version: z.literal(1),
   task_id: taskIdSchema,
@@ -247,6 +321,7 @@ export const implementationPlanSchema = z.strictObject({
   references: z.array(nonempty),
   asset_notes: z.array(nonempty),
   asset_plan: z.array(assetPlanEntrySchema).optional(),
+  binding_map_path: nonempty.optional(),
   checks: z.array(planCheckSchema).min(1),
 });
 
@@ -325,6 +400,7 @@ export const agentReportSchema = z.strictObject({
     requirement: nonempty, path: nonempty,
   })).optional(),
   plan_sha256: sha256.optional(),
+  binding_map_sha256: sha256.optional(),
   self_checks: z.array(selfCheckSchema).optional(),
   asset_bindings: z.array(z.strictObject({
     asset_id: nonempty, actual_path: nonempty.nullable().optional(), actual_guid: nonempty.nullable().optional(),
@@ -353,8 +429,8 @@ export const assetUsageManifestSchema = z.strictObject({
     purpose: nonempty, usage_policy: z.enum(['IMPLEMENTATION_REQUIRED','IMPLEMENTATION_OPTIONAL','REFERENCE_ONLY','CONTENT_PLACEHOLDER','EXTERNAL_RUNTIME_ASSET','FORBIDDEN_RUNTIME']), required: z.boolean(),
     resolution: z.strictObject({ status: z.enum(['REUSE','IMPORT','BLOCKED','AMBIGUOUS','REFERENCE_ONLY','EXTERNAL_REPLACEMENT']), project_asset: z.strictObject({ path: nonempty, guid: nonempty.optional(), byte_sha256: sha256.optional(), normalized_sha256: sha256.optional() }).optional() }),
     expected_usage: z.union([
-      z.strictObject({ scene: nonempty.optional(), prefab: nonempty.optional(), game_object: nonempty.optional(), component: nonempty.optional(), field: nonempty.optional(), field_path: nonempty.optional() }),
-      z.array(z.strictObject({ scene: nonempty.optional(), prefab: nonempty.optional(), game_object: nonempty.optional(), component: nonempty.optional(), field: nonempty.optional(), field_path: nonempty.optional() })),
+      z.strictObject({ ...usageIdentityFields, state: nonempty.optional(), scene: nonempty.optional(), prefab: nonempty.optional(), game_object: nonempty.optional(), component: nonempty.optional(), field: nonempty.optional(), field_path: nonempty.optional() }),
+      z.array(z.strictObject({ ...usageIdentityFields, state: nonempty.optional(), scene: nonempty.optional(), prefab: nonempty.optional(), game_object: nonempty.optional(), component: nonempty.optional(), field: nonempty.optional(), field_path: nonempty.optional() })),
     ]).optional(),
     replacement: z.strictObject({ kind: nonempty, path: nonempty }).nullable().optional(),
   })),

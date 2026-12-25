@@ -25,7 +25,7 @@ export function controllerLeaseInstructions(cli: string, taskId: string, protoco
 export function installReportProtocol(resources: string) {
   const directory = resolve(resources, 'workflow');
   mkdirSync(directory, { recursive: true });
-  for (const name of ['agent-report', 'implementation-plan', 'lease-ready', 'lease-granted', 'lease-done']) {
+  for (const name of ['agent-report', 'implementation-plan', 'binding-map', 'lease-ready', 'lease-granted', 'lease-done']) {
     const target = name.startsWith('lease-') ? name + '.json' : name + '.schema.json';
     copyFileSync(resolve(packageRoot, 'schemas', name + '.json'), resolve(directory, target));
   }
@@ -48,6 +48,10 @@ ${step + 5}. On restart run ${command('recover')}. Reconcile the saved round, ro
 
 export function refreshControllerOrchestration(taskId: string, root: string, resources: string, staged: boolean) {
   const prompt = resolve(resources, 'controller.md');
+  const workflow = resolve(resources, 'workflow');
+  for (const name of ['agent-report', 'implementation-plan', 'binding-map']) {
+    copyFileSync(resolve(packageRoot, 'schemas', name + '.json'), resolve(workflow, name + '.schema.json'));
+  }
   const existing = readFileSync(prompt, 'utf8');
   const section = /^([0-9]+)\. Start the (?:first )?execution round with.*\r?\n[\s\S]*?^[0-9]+\. On restart.*$/m;
   const match = section.exec(existing);
@@ -77,17 +81,21 @@ export function writeControllerBootstrap(taskId: string, root: string, resources
   const workflowPath = resolve(workflow, 'workflow.yaml');
   const schema = resolve(workflow, 'agent-report.schema.json');
   const planSchema = resolve(workflow, 'implementation-plan.schema.json');
+  const bindingSchema = resolve(workflow, 'binding-map.schema.json');
   const prompt = resolve(resources, 'controller.md');
   const manifest = resolve(resources, 'task-resources.json');
   const cli = controllerCommand(root);
 
   copyFileSync(resolve(packageRoot, staged ? 'workflows/ui-figma-staged.yaml' : 'workflows/ui-figma.yaml'), workflowPath);
   copyFileSync(resolve(packageRoot, 'schemas/agent-report.json'), schema);
-  if (staged || protocol) copyFileSync(resolve(packageRoot, 'schemas/implementation-plan.json'), planSchema);
+  if (staged || protocol) {
+    copyFileSync(resolve(packageRoot, 'schemas/implementation-plan.json'), planSchema);
+    copyFileSync(resolve(packageRoot, 'schemas/binding-map.json'), bindingSchema);
+  }
   writeFileSync(manifest, JSON.stringify({
     task_id: taskId, status: 'awaiting_kepler_start', mode: ui ? 'ui' : 'general', ...(staged ? { workflow_version: 2 } : {}),
     workspace, ...(protocol ? { report_protocol_version: 1 } : {}),
-    attach: [ticket, workflowPath, schema, ...leaseSchemas, ...(staged || protocol ? [planSchema] : []), clarification, requirement, figmaManifest, contract], controller_prompt: prompt,
+    attach: [ticket, workflowPath, schema, ...leaseSchemas, ...(staged || protocol ? [planSchema, bindingSchema] : []), clarification, requirement, figmaManifest, contract], controller_prompt: prompt,
   }, null, 2));
   writeFileSync(clarification, JSON.stringify({ task_id: taskId, status: 'NEEDS_CLARIFICATION', questions: [] }, null, 2));
   writeFileSync(requirement, JSON.stringify({
@@ -99,8 +107,8 @@ export function writeControllerBootstrap(taskId: string, root: string, resources
   writeFileSync(contract, JSON.stringify({ task_id: taskId, status: 'PENDING' }, null, 2));
   writeFileSync(figmaManifest, JSON.stringify({ schema_version: 2, references: [], assets: [], task_id: taskId, status: ui ? 'PENDING' : 'NOT_REQUIRED', mcp_server: null, figma_files: [], frames: [], nodes: [], resources: [], candidates: [] }, null, 2));
   const intakeSteps = staged ? `2. Start one dedicated BA session in the attached checkout. BA owns ${clarification}, ${requirement} and the requirement portion of ${contract}. BA must close scope from the ticket, images and links. For an existing popup merge, preserve current behavior and data sources by default. Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to ${clarification}, wait for user answers, record each answer with source \"user\", then update the log before returning READY. Never return NEEDS_CLARIFICATION with an empty questions array. A READY requirement contract does not require resolved Figma links yet.
-3. If the requirement marks design_reference.required=true, start Resource Resolver to fill ${figmaManifest} using approved Figma access. Ticket 213's link and images are enough to begin lookup. List every required implementation asset in design_reference.assets with its node, state and field path. Resolve each to a separate approved source in manifest.assets and put QA frames in references. If multiple frames match, record candidates and ask the user to choose. If access is missing, name the resource and permission needed. Stop on BLOCKED or AMBIGUOUS. Have BA finish ${contract} using only the resolved design references, the workspace and agreed requirements, then release its lock. Run \`${cli} validate-task ${taskId} --ui\`. Stop unless the final contract passes READY.` : `2. Start one dedicated BA session in the attached checkout. Give it only the ticket, images, links, contract schema and this task's workspace metadata. BA must close scope from the ticket, images and links. For an existing popup merge, preserve current behavior and data sources by default. Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to ${clarification}, wait for user answers, record each answer with source \"user\", then update the log before returning READY. Never return NEEDS_CLARIFICATION with an empty questions array. The BA session owns ${clarification}, ${requirement}, and the requirement portion of ${contract}; it must never invent Figma URLs or node IDs and must release its BA lock after the requirement is ready.
-3. If the requirement contract says design_reference.required=true, start one Resource Resolver session after BA READY. It owns ${figmaManifest}, uses only the approved Figma MCP scope, records candidates, match methods, node IDs and revision, and returns BLOCKED or AMBIGUOUS when deterministic resolution fails. List every required implementation asset in design_reference.assets with its node, state and field path. Resolve each to a separate approved source in manifest.assets and put QA frames in references. If multiple frames match, surface candidates for user selection. It must not edit requirements or Unity code.
+3. If the requirement marks design_reference.required=true, start Resource Resolver to fill ${figmaManifest} using approved Figma access. Ticket 213's link and images are enough to begin lookup. List every required implementation asset in design_reference.assets with its node, state and field path. Persist stable usage_id values and identify each repeated occurrence separately. Resolve each to a separate approved source in manifest.assets and put QA frames in references. If multiple frames match, record candidates and ask the user to choose. If access is missing, name the resource and permission needed. Stop on BLOCKED or AMBIGUOUS. Have BA finish ${contract} using only the resolved design references, the workspace and agreed requirements, then release its lock. Run \`${cli} validate-task ${taskId} --ui\`. Stop unless the final contract passes READY.` : `2. Start one dedicated BA session in the attached checkout. Give it only the ticket, images, links, contract schema and this task's workspace metadata. BA must close scope from the ticket, images and links. For an existing popup merge, preserve current behavior and data sources by default. Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to ${clarification}, wait for user answers, record each answer with source \"user\", then update the log before returning READY. Never return NEEDS_CLARIFICATION with an empty questions array. The BA session owns ${clarification}, ${requirement}, and the requirement portion of ${contract}; it must never invent Figma URLs or node IDs and must release its BA lock after the requirement is ready.
+3. If the requirement contract says design_reference.required=true, start one Resource Resolver session after BA READY. It owns ${figmaManifest}, uses only the approved Figma MCP scope, records candidates, match methods, node IDs and revision, and returns BLOCKED or AMBIGUOUS when deterministic resolution fails. List every required implementation asset in design_reference.assets with its node, state and field path. Persist stable usage_id values and identify each repeated occurrence separately. Resolve each to a separate approved source in manifest.assets and put QA frames in references. If multiple frames match, surface candidates for user selection. It must not edit requirements or Unity code.
 4. After Resource Resolver finishes, have BA complete ${contract} from the verified manifest, workspace and agreed requirements. Then run \`${cli} validate-task ${taskId}\`. When design_reference.required=true, do not run validation before the manifest is RESOLVED. Stop unless the final contract passes READY.`;
   writeFileSync(prompt, `# Unity kepler loop Controller: ${taskId}
 

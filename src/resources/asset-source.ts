@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { parseUnityFiles } from '../assets/unity-yaml-parser.js';
+import { bindingFailure, compareSprite, createMappedLocatorReader, expectedSprite, type SpriteIdentity } from '../assets/mapped-binding.js';
+import { createRuntimeObservationVerifier, type RuntimeCaptureRegistration } from '../assets/runtime-binding-capture.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, resolve } from 'node:path';
@@ -7,11 +9,21 @@ import { buildAssetIndex, indexPath, projectIdFor, resolveAsset, type AssetIndex
 import { gitRead } from '../workspace/discovery.js';
 import { resourceFile } from '../orchestration/verdict.js';
 import { assetUsageManifestSchema, figmaResourceManifestSchema, referenceFrames,
-  type TaskContract, type ImplementationPlan, type FigmaResourceManifest, type sourceAssetSchema } from '../validation/schemas.js';
+  type TaskContract, type ImplementationPlan, type FigmaResourceManifest, type sourceAssetSchema, type BindingMap } from '../validation/schemas.js';
 import { requiredVisualQaCases } from '../visual-qa.js';
+import { bindingChecklist } from './binding-map.js';
 import type { FigmaCatalog } from './figma-resolver.js';
 
-type Context = { resources: string; contract: TaskContract; plan?: ImplementationPlan; round?: number };
+export type BindingApproval = {
+  map: BindingMap;
+  sha256: string;
+  checkout_fingerprint: string;
+  states?: Readonly<Record<string, string>>;
+  project?: string;
+  registration?: RuntimeCaptureRegistration;
+};
+type Context = { resources: string; contract: TaskContract; plan?: ImplementationPlan; round?: number; bindingApproval?: BindingApproval };
+type SubmittedEvidence = { path: string; sha256?: string };
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const manifestName = 'intake/figma-resource-manifest.json';
 const selectionName = 'intake/asset-source-selections.json';
@@ -108,6 +120,7 @@ function requirements({ resources, contract, plan }: Context) {
 
 export function sourcePreflight(context: Context, persist = true) {
   const { resources, contract } = context;
+  const mapped = Boolean(context.plan?.binding_map_path || context.bindingApproval);
   const path = resolve(resources, manifestName);
   const report = {
     task_id: contract.task_id, status: 'READY' as 'READY' | 'BLOCKED',
@@ -120,12 +133,15 @@ export function sourcePreflight(context: Context, persist = true) {
     bytes?: Buffer; type?: string; referenceHashes: Set<string>;
   }[] = [];
   try {
-    const { required, declared, cases, usage } = requirements(context);
+    const { required: legacyRequired, declared, cases, usage } = requirements(context);
     const manifest = existsSync(path) ? figmaResourceManifestSchema.parse(read(path)) : undefined;
     const assets = manifest?.schema_version === 2 ? manifest.assets : [];
-    for (const asset of assets) if (asset.required !== false) required.add(asset.asset_id);
-    for (const item of manifest?.resources ?? []) {
-      if (item.usage_policy === 'IMPLEMENTATION_REQUIRED') required.add(item.id);
+    const required = mapped ? new Set(bindingChecklist(context).requiredAssets) : legacyRequired;
+    if (!mapped) {
+      for (const asset of assets) if (asset.required !== false) required.add(asset.asset_id);
+      for (const item of manifest?.resources ?? []) {
+        if (item.usage_policy === 'IMPLEMENTATION_REQUIRED') required.add(item.id);
+      }
     }
     if (!required.size) return { report, sources };
     if (!manifest || manifest.task_id !== contract.task_id || manifest.status !== 'RESOLVED') {
@@ -204,7 +220,7 @@ export function sourcePreflight(context: Context, persist = true) {
         }
         const bindings = [...(expected?.expected_usage ?? []), ...(contract.state_matrix ?? []).flatMap(state =>
           state.bindings.filter(b => b.asset_id === id).map(b => ({ state: state.state, field_path: b.field_path, prefab: state.target })))];
-        if (bindings.some(b => !asset.expected_usage.some(u => u.state === b.state && u.field_path === b.field_path &&
+        if (!mapped && bindings.some(b => !asset.expected_usage.some(u => u.state === b.state && u.field_path === b.field_path &&
             (!b.prefab || !u.prefab || b.prefab === u.prefab) && (!('scene' in b) || !b.scene || b.scene === u.scene)))) {
           throw new Error('missing expected state or field path');
         }
@@ -318,7 +334,7 @@ function readManifestWithSources(path: string, sources: Sources) {
 
 function recordSources(context: Context, sources: Sources, persist = true) {
   const { resources, contract } = context;
-  const project = contract.repository.path;
+  const project = context.bindingApproval?.project ?? contract.repository.path;
   const stateRoot = resolve(resources, '../../..');
   const projectId = projectIdFor(project);
   const evidence = resolve(resources, provenanceName);
@@ -481,7 +497,7 @@ export function prepareSources(context: Context) {
   if (sources.some(item => !item.bytes)) return 'Run source-preflight to fetch approved resources before handoff.';
   const record = recordSources(context, sources, false);
   const { assets: rows, index: indexFile } = record;
-  const project = contract.repository.path;
+  const project = context.bindingApproval?.project ?? contract.repository.path;
   const projectId = projectIdFor(project);
   const stateRoot = resolve(resources, '../../..');
   if (!existsSync(resolve(project, 'Assets'))) return 'Unity asset index not found. Run asset-index build first.';
@@ -537,7 +553,7 @@ export function prepareSources(context: Context) {
 
 type ExpectedUsage = Sources[number]['asset']['expected_usage'][number];
 
-function bindingAuditContext({ resources, contract }: Context, round: number, persist: boolean) {
+function bindingAuditContext({ resources, contract, bindingApproval }: Context, round: number, persist: boolean) {
   const path = resolve(resources, provenanceName);
   const record = read(resourceFile(resources, provenanceName).physical) as ReturnType<typeof recordSources>;
   if (record.task_id !== contract.task_id || record.manifest_sha256 !== hash(readFileSync(resourceFile(resources, manifestName).physical))) {
@@ -548,7 +564,7 @@ function bindingAuditContext({ resources, contract }: Context, round: number, pe
       hash(readFileSync(resourceFile(resources, snapshot).physical)) !== record.index_sha256) {
     throw new Error('Unity asset index evidence changed after handoff or provenance belongs to another round');
   }
-  const project = contract.repository.path;
+  const project = bindingApproval?.project ?? contract.repository.path;
   const index = buildAssetIndex(project, projectIdFor(project), resolve(resources, '../../..'), persist);
   return { resources, snapshot, project, index, record, path };
 }
@@ -581,7 +597,8 @@ function resolveBindingSource(audit: ReturnType<typeof bindingAuditContext>, sou
       actual !== preparedImport(resources, record, row) && !sharedImport) {
     throw new Error('Unexpected import path for ' + asset.asset_id);
   }
-  const guid = readFileSync(resolve(project, actual + '.meta'), 'utf8').match(/^guid:\s*([a-f0-9]{32})/im)?.[1];
+  resourceFile(project, actual);
+  const guid = readFileSync(resourceFile(project, actual + '.meta').physical, 'utf8').match(/^guid:\s*([a-f0-9]{32})/im)?.[1];
   if (!guid) throw new Error('Missing Unity GUID for ' + actual);
   const imported = !sharedImport && (row.import_path === actual || row.resolution.status !== 'MATCH');
   row.imported = { path: actual, guid, action: imported ? 'IMPORT' : 'REUSE' };
@@ -644,6 +661,7 @@ type BindingDiagnostic = {
 };
 
 export function diagnoseSourceBindings(context: Context, round: number, errors: string[] = []) {
+  if (context.bindingApproval) return auditMappedBindings(context, context.bindingApproval, round, errors).diagnostic;
   const { resources, contract } = context;
   const { report, sources } = sourcePreflight(context, false);
   const ids = new Set(report.assets.map(asset => asset.asset_id));
@@ -730,7 +748,8 @@ export function diagnoseSourceBindings(context: Context, round: number, errors: 
   return { task_id: contract.task_id, round, mode: 'diagnostic', counts, errors: [...new Set(global)], results };
 }
 
-export function verifySourceBindings(context: Context, round: number, evidence?: { path: string }[]) {
+export function verifySourceBindings(context: Context, round: number, evidence?: SubmittedEvidence[]) {
+  if (context.bindingApproval) return verifyMappedBindings(context, context.bindingApproval, round, evidence);
   const { resources, contract } = context;
   const { report, sources } = sourcePreflight(context);
   if (report.status === 'BLOCKED') throw new Error(report.blocking_reasons.join(' '));
@@ -769,4 +788,149 @@ export function verifySourceBindings(context: Context, round: number, evidence?:
     if (evidence && !evidence.some(entry => entry.path === item)) throw new Error('Register ' + item + ' as evidence');
   }
   return paths;
+}
+
+type MappedBinding = BindingMap['bindings'][number];
+type MappedCheck = MappedBinding['state_checks'][number];
+type BindingFailure = ReturnType<typeof bindingFailure>;
+
+function auditMappedBindings(context: Context, approval: BindingApproval, round: number, errors: string[], evidence?: SubmittedEvidence[]) {
+  const { resources, contract } = context;
+  const { map, sha256, checkout_fingerprint, registration } = approval;
+  const { report, sources } = sourcePreflight(context, false);
+  const project = approval.project ?? contract.repository.path;
+  const global = [...errors, ...report.blocking_reasons.filter(reason =>
+    !report.assets.some(asset => reason.startsWith(asset.asset_id + ': ')))];
+  const readLocator = createMappedLocatorReader(project);
+  const verifyRuntime = createRuntimeObservationVerifier({ resources, project, taskId: contract.task_id, round,
+    mappingSha256: sha256, checkoutFingerprint: checkout_fingerprint, registration, evidence });
+  const paths = new Set<string>();
+  let audit: ReturnType<typeof bindingAuditContext> | undefined;
+  if (!global.length && sources.length) {
+    try { audit = bindingAuditContext(context, round, false); }
+    catch (error) { global.push((error as Error).message); }
+  }
+  const resolved = new Map<string, ReturnType<typeof resolveBindingSource> | BindingFailure>();
+  function sourceFor(assetId: string) {
+    const cached = resolved.get(assetId);
+    if (cached) return cached;
+    const source = sources.find(item => item.asset.asset_id === assetId);
+    const preflightError = report.blocking_reasons.find(reason => reason.startsWith(assetId + ': '));
+    let result: ReturnType<typeof resolveBindingSource> | BindingFailure;
+    if (global.length) result = bindingFailure('AUDIT_CONTEXT', global.join(' '), true);
+    else if (!audit || !source) result = bindingFailure('MISSING_SOURCE', preflightError ?? 'Missing approved asset source ' + assetId, true);
+    else {
+      try { result = resolveBindingSource(audit, source); }
+      catch (error) { result = bindingFailure('SOURCE_RESOLUTION', (error as Error).message, true); }
+    }
+    resolved.set(assetId, result);
+    return result;
+  }
+  function inspect(binding: MappedBinding) {
+    const { asset_id, verification, target, expected_sprite } = binding;
+    const located = readLocator(target.path, verification.kind === 'serialized' ? verification.locator : verification.source);
+    if (!located.ok) return located;
+    const source = sourceFor(asset_id);
+    if ('ok' in source) return source;
+    let expected;
+    try { expected = expectedSprite(project, source.actual, source.guid.toLowerCase(), expected_sprite); }
+    catch (error) { return bindingFailure('SPRITE_ID_UNAVAILABLE', (error as Error).message, true); }
+    const { reference } = located;
+    const checked = compareSprite(expected, { path: reference.asset_path, guid: reference.guid, file_id: reference.file_id });
+    return { ...checked, expected, observed: reference };
+  }
+  function runtime(binding: MappedBinding, check: MappedCheck, expected: SpriteIdentity) {
+    const result = verifyRuntime(binding, check, expected);
+    if (result.ok) for (const path of result.evidencePaths) paths.add(path);
+    return result;
+  }
+
+  const usesByBinding = new Map<string, BindingMap['usages']>();
+  for (const usage of map.usages) {
+    const uses = usesByBinding.get(usage.binding_id) ?? [];
+    uses.push(usage);
+    usesByBinding.set(usage.binding_id, uses);
+  }
+  const projected = new Map<string, Record<string, unknown> & { status: string }>();
+  const groups = new Map<string, { code: string; reason: string; target: string; usage_ids: string[] }>();
+  const bindings = map.bindings.map(binding => {
+    const serialized = inspect(binding);
+    const observations = new Map<string, ReturnType<typeof runtime> | BindingFailure>();
+    for (const usage of usesByBinding.get(binding.id) ?? []) {
+      const check = binding.state_checks.find(item => item.id === usage.state_check_id);
+      const row = { usage_id: usage.usage_id, binding_id: binding.id, asset_id: binding.asset_id,
+        state: approval.states?.[usage.usage_id] ?? check?.state ?? null, target: binding.target.path,
+        state_check_id: usage.state_check_id };
+      let result: typeof serialized | ReturnType<typeof runtime> = serialized;
+      if (serialized.ok && binding.verification.kind === 'runtime') {
+        const key = check?.id ?? '';
+        const observed = observations.get(key) ?? (check && serialized.expected ? runtime(binding, check, serialized.expected) :
+          bindingFailure('MISSING_VERIFICATION', 'Runtime usage has no approved state check'));
+        observations.set(key, observed);
+        result = observed;
+      }
+      if (result.ok) {
+        projected.set(usage.usage_id, { ...row,
+          status: binding.verification.kind === 'serialized' ? 'VERIFIED_SERIALIZED' : 'VERIFIED_RUNTIME' });
+      } else {
+        const key = JSON.stringify([binding.target.path, result.code, result.reason]);
+        const group = groups.get(key) ?? { code: result.code, reason: result.reason, target: binding.target.path, usage_ids: [] };
+        group.usage_ids.push(usage.usage_id);
+        groups.set(key, group);
+        projected.set(usage.usage_id, { ...row, status: result.blocked ? 'BLOCKED' : 'UNRESOLVED',
+          code: result.code, reason: result.reason });
+      }
+    }
+    return { id: binding.id, binding_id: binding.id, asset_id: binding.asset_id, target: binding.target.path,
+      status: serialized.ok ? 'USED' : 'MISSING', serialized, observations: Object.fromEntries(observations) };
+  });
+  const results = map.usages.map(usage => projected.get(usage.usage_id) ?? {
+    usage_id: usage.usage_id, binding_id: usage.binding_id, status: 'UNRESOLVED', code: 'MISSING_USAGE_MAPPING' });
+  const counts = { total: results.length, verified: 0, blocked: 0, unresolved: 0,
+    bindings: bindings.length, sources_total: report.assets.length, sources_verified: sources.filter(item => item.bytes).length };
+  for (const result of results) {
+    if (result.status.startsWith('VERIFIED_')) counts.verified++;
+    else if (result.status === 'BLOCKED') counts.blocked++;
+    else counts.unresolved++;
+  }
+  const artifact = { schema_version: 2, task_id: contract.task_id, round, binding_map_sha256: sha256,
+    checkout_fingerprint, manifest_sha256: audit?.record.manifest_sha256, bindings, results, failures: [...groups.values()],
+    summary: {
+      sources: { total: counts.sources_total, verified: counts.sources_verified },
+      usages: { total: counts.total, verified: counts.verified, blocked: counts.blocked, unresolved: counts.unresolved },
+      physical_bindings: counts.bindings,
+    } };
+  return { artifact, audit, paths, diagnostic: { ...artifact, mode: 'diagnostic', counts, errors: [...new Set(global)] } };
+}
+
+function verifyMappedBindings(context: Context, approval: BindingApproval, round: number, evidence?: SubmittedEvidence[]) {
+  const summary = auditMappedBindings(context, approval, round, [], evidence);
+  const { artifact, diagnostic, audit, paths } = summary;
+  if (!audit || diagnostic.errors.length || diagnostic.counts.verified !== diagnostic.counts.total) {
+    const reasons = diagnostic.failures.map(group =>
+      group.code + ': ' + group.reason + ' (' + group.usage_ids.join(', ') + ')');
+    throw new Error([...diagnostic.errors, ...reasons].join('\n') || 'No verified binding audit context.');
+  }
+  const { resources } = context;
+  const bindingPath = 'evidence/round-' + String(round).padStart(3, '0') + '/asset-bindings.json';
+  const file = resolve(resources, bindingPath);
+  const provenance = { ...audit.record, binding_map_sha256: approval.sha256, checkout_fingerprint: approval.checkout_fingerprint };
+  const registered = [...new Set([...audit.record.evidence, bindingPath, ...paths])];
+  if (!evidence) {
+    mkdirSync(dirname(file), { recursive: true });
+    save(file, artifact);
+    save(audit.path, provenance);
+  } else {
+    if (JSON.stringify(artifact) !== JSON.stringify(read(resourceFile(resources, bindingPath).physical)) ||
+        JSON.stringify(provenance) !== JSON.stringify(read(resourceFile(resources, provenanceName).physical))) {
+      throw new Error('Binding or provenance evidence changed. Rerun source-audit on the approved candidate.');
+    }
+    for (const path of registered) {
+      const entry = evidence.find(item => item.path === path);
+      if (!entry || (entry.sha256 && entry.sha256 !== hash(readFileSync(resourceFile(resources, path).physical)))) {
+        throw new Error('Register current ' + path + ' as evidence');
+      }
+    }
+  }
+  return registered;
 }

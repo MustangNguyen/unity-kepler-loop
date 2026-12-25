@@ -110,6 +110,10 @@
               }
             ]
           },
+          "behavior_check_id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
           "required": {
             "type": "boolean"
           },
@@ -146,6 +150,10 @@
         ],
         "additionalProperties": false
       }
+    },
+    "binding_map_path": {
+      "type": "string",
+      "pattern": "\\S"
     },
     "checks": {
       "minItems": 1,

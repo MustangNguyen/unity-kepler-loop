@@ -1,3 +1,4 @@
+import { assertIntegrationBindings, mappedReviewSummary } from './handoff.js';
 import { effectiveTargetPaths } from '../resources/asset-source.js';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -29,12 +30,12 @@ export function reviewBatch(db: DatabaseSync, taskId: string, round: number, res
   }));
   if (task.status === 'EXECUTING') transitionTask(db, taskId, 'COLLECTING', 'reports requested', 'controller');
   if (getTask(db, taskId)?.status === 'COLLECTING') transitionTask(db, taskId, 'REVIEWING', 'reports collected', 'controller');
-  const verdict = calculateVerdict(reports);
   const visualQa = visualQaGate(resolve(resources, '..', '..', '..'), taskId, resources, round);
+  const binding = check ? mappedReviewSummary(db, { taskId, round, resources, contract: contractFor(db, resources, taskId) }) : undefined;
+  const verdict = { ...calculateVerdict(reports), visual_qa: visualQa, ...(binding ? { binding } : {}) };
   if (visualQa.status !== 'PASS') {
     if (verdict.status === 'PASS') verdict.status = 'BLOCKED';
     verdict.pass = false;
-    (verdict as any).visual_qa = visualQa;
   }
   if (verdict.status === 'BLOCKED') transitionTask(db, taskId, 'BLOCKED', 'AGENT_BLOCKED', 'controller');
   return { reports, verdict, task: getTask(db, taskId)! };
@@ -102,6 +103,8 @@ export function verifyIntegration(db: DatabaseSync, taskId: string, resources: s
   }
   assertNoAgentLocks(db, taskId);
   if (!existsSync(run.report_path)) throw new Error(`Waiting for integration report: ${run.report_path}`);
+  const contract = contractFor(db, resources, taskId);
+  const mapped = assertIntegrationBindings(db, { taskId, round: task.current_round, resources, contract }, true);
   if (task.status === 'INTEGRATING') transitionTask(db, taskId, 'VERIFYING', 'integration report submitted', 'controller');
   try {
     const reports = collectReports(db, taskId, task.current_round, resources);
@@ -109,7 +112,6 @@ export function verifyIntegration(db: DatabaseSync, taskId: string, resources: s
     if (reports.length !== 1 || report.role !== 'integrator' || !calculateVerdict(reports).pass) {
       throw new Error('Integrator did not pass final validation.');
     }
-    const contract = contractFor(db, resources, taskId);
     const visualQa = visualQaGate(resolve(resources, '..', '..', '..'), taskId, resources, task.current_round - 1);
     if (visualQa.status !== 'PASS') throw new Error(`Visual QA gate ${visualQa.status}: ${JSON.stringify(visualQa)}`);
     const provenance = validateAssetProvenance(resolve(resources, '..', '..', '..', 'state', 'projects', projectIdFor(task.workspace?.path ?? contract.repository.path)), task.workspace?.path ?? contract.repository.path, taskId);
@@ -139,6 +141,7 @@ export function verifyIntegration(db: DatabaseSync, taskId: string, resources: s
       }
     }
     for (const required of contract.validation_commands) {
+      if (mapped?.runtime && required.name === 'runtime-binding-capture') continue;
       const checks = report.commands.filter(item => item.command === required.command);
       if (!checks.length || checks.some(item => item.exit_code !== 0 || item.duration_ms > required.timeout_seconds * 1000)) {
         throw new Error(`Validation was missing or failed: ${required.name}.`);

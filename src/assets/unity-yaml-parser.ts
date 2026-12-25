@@ -43,3 +43,39 @@ export function parseUnityYaml(path: string, projectRoot?: string): UnityParseRe
   const result = { references: refs, diagnostics }; cache.set(key, { mtime: st.mtimeMs, size: st.size, result }); return result;
 }
 export function parseUnityFiles(projectRoot: string, paths?: string[]): UnityParseResult { const all: UnityParseResult = { references: [], diagnostics: [] }; const list = paths?.map(p => resolve(projectRoot, p)) ?? []; for (const path of list) if (existsSync(path)) { const result = parseUnityYaml(path, projectRoot); all.references.push(...result.references); all.diagnostics.push(...result.diagnostics.map(diagnostic => `${path}: ${diagnostic}`)); } return all; }
+
+/** Parse Unity's serialized property paths without guessing from a matching GUID. */
+export function unityProperties(lines: string[]) {
+  const properties = new Map<string, string[]>();
+  const parents: Array<{ indent: number; key: string; index: number }> = [];
+  for (const line of lines.slice(1)) {
+    const field = line.match(/^( *)([A-Za-z_][\w-]*):\s*(.*)$/);
+    const item = line.match(/^( *)-\s+(.*)$/);
+    if (!field && !item) continue;
+    const indent = (field ?? item)![1].length;
+    while (parents.length && (item ? parents.at(-1)!.indent > indent : parents.at(-1)!.indent >= indent)) {
+      parents.pop();
+    }
+    if (item) {
+      const parent = parents.at(-1);
+      if (!parent) continue;
+      const key = 'Array.data[' + parent.index++ + ']';
+      const subfield = item[2].match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
+      const path = [...parents.map(entry => entry.key), key];
+      if (subfield) {
+        path.push(subfield[1]);
+        parents.push({ indent: indent + 1, key, index: 0 });
+        if (!subfield[2]) parents.push({ indent: indent + 2, key: subfield[1], index: 0 });
+      }
+      const name = path.join('.');
+      properties.set(name, [...(properties.get(name) ?? []), subfield ? subfield[2] : item[2]]);
+    } else if (field) {
+      const name = [...parents.map(entry => entry.key), field[2]].join('.');
+      properties.set(name, [...(properties.get(name) ?? []), field[3]]);
+      if (!field[3]) parents.push({ indent, key: field[2], index: 0 });
+    }
+  }
+  return properties;
+}
+
+export { blocks as unityBlocks, referenceValue as unityReferenceValue };

@@ -1,0 +1,427 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "number",
+      "const": 1
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "round": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    },
+    "usages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "usage_id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "binding_id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "state_check_id": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "required": [
+          "usage_id",
+          "binding_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "bindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "asset_id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "target": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "existing"
+                  },
+                  "path": {
+                    "type": "string",
+                    "allOf": [
+                      {
+                        "pattern": "\\S"
+                      },
+                      {
+                        "pattern": "^Assets\\/(?:[^/\\\\]+\\/)*[^/\\\\]+\\.(?:prefab|unity)$"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "create"
+                  },
+                  "path": {
+                    "type": "string",
+                    "allOf": [
+                      {
+                        "pattern": "\\S"
+                      },
+                      {
+                        "pattern": "^Assets\\/(?:[^/\\\\]+\\/)*[^/\\\\]+\\.(?:prefab|unity)$"
+                      }
+                    ]
+                  },
+                  "creation": {
+                    "type": "object",
+                    "properties": {
+                      "step": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "self_check_id": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      }
+                    },
+                    "required": [
+                      "step",
+                      "self_check_id"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path",
+                  "creation"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "expected_sprite": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "main_sprite"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "named_sprite"
+                  },
+                  "name": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "verification": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "serialized"
+                  },
+                  "locator": {
+                    "type": "object",
+                    "properties": {
+                      "game_object_path": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "game_object_file_id": {
+                        "type": "string",
+                        "pattern": "^-?\\d+$"
+                      },
+                      "component": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "component_file_id": {
+                        "type": "string",
+                        "pattern": "^-?\\d+$"
+                      },
+                      "component_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "field": {
+                        "type": "string",
+                        "allOf": [
+                          {
+                            "pattern": "\\S"
+                          },
+                          {
+                            "pattern": "^[A-Za-z_][\\w]*(?:\\.[A-Za-z_][\\w]*(?:\\[\\d+\\])?)*$"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "game_object_path",
+                      "component",
+                      "field"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "edit": {
+                    "type": "object",
+                    "properties": {
+                      "step": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "self_check_id": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      }
+                    },
+                    "required": [
+                      "step",
+                      "self_check_id"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "locator"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "runtime"
+                  },
+                  "source": {
+                    "type": "object",
+                    "properties": {
+                      "game_object_path": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "game_object_file_id": {
+                        "type": "string",
+                        "pattern": "^-?\\d+$"
+                      },
+                      "component": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "component_file_id": {
+                        "type": "string",
+                        "pattern": "^-?\\d+$"
+                      },
+                      "component_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "field": {
+                        "type": "string",
+                        "allOf": [
+                          {
+                            "pattern": "\\S"
+                          },
+                          {
+                            "pattern": "^[A-Za-z_][\\w]*(?:\\.[A-Za-z_][\\w]*(?:\\[\\d+\\])?)*$"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "game_object_path",
+                      "component",
+                      "field"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "destination": {
+                    "type": "object",
+                    "properties": {
+                      "game_object_path": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "game_object_file_id": {
+                        "type": "string",
+                        "pattern": "^-?\\d+$"
+                      },
+                      "component": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "component_file_id": {
+                        "type": "string",
+                        "pattern": "^-?\\d+$"
+                      },
+                      "component_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "field": {
+                        "type": "string",
+                        "allOf": [
+                          {
+                            "pattern": "\\S"
+                          },
+                          {
+                            "pattern": "^[A-Za-z_][\\w]*(?:\\.[A-Za-z_][\\w]*(?:\\[\\d+\\])?)*$"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "game_object_path",
+                      "component",
+                      "field"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "edit": {
+                    "type": "object",
+                    "properties": {
+                      "step": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "self_check_id": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      }
+                    },
+                    "required": [
+                      "step",
+                      "self_check_id"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "source",
+                  "destination"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "state_checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "state": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "case_id": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "actions": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "ready_when": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "fixture": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              },
+              "required": [
+                "id",
+                "state",
+                "case_id",
+                "actions",
+                "ready_when"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "id",
+          "asset_id",
+          "target",
+          "expected_sprite",
+          "verification",
+          "state_checks"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "task_id",
+    "round",
+    "usages",
+    "bindings"
+  ],
+  "additionalProperties": false
+}

@@ -1,3 +1,5 @@
+import { bindingChecklist } from './resources/binding-map.js';
+import { runRuntimeBindingCapture } from './assets/runtime-binding-capture.js';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -13,7 +15,7 @@ import { addReportEvidence, checkReport, finalizeReport, initReport, reportProto
 import { type ReportRun, collectReports, calculateVerdict, writeEvidenceManifest } from './orchestration/verdict.js';
 import { approveContract, assertNoAgentLocks, contractFor, reviewBatch, verifyIntegration } from './orchestration/finalize.js';
 import { recover } from './orchestration/recovery.js';
-import { auditBindings, diagnoseBindings, assertHandoffCollect, assertHandoffSlot, checkHandoff, enableStagedWorkflow, failedImplementationForRepair, handoffLaunch, handoffStatus, isStagedWorkflow, qaBasis, recordHandoffRelease, refreshPreparedSources } from './orchestration/handoff.js';
+import { approvedBindingMap, requeueBindingWriter, auditBindings, diagnoseBindings, assertHandoffCollect, assertHandoffSlot, checkHandoff, enableStagedWorkflow, failedImplementationForRepair, handoffLaunch, handoffStatus, isStagedWorkflow, qaBasis, recordHandoffRelease, refreshPreparedSources } from './orchestration/handoff.js';
 import { makeAdapter } from './adapters/kepler.js';
 import { controllerCommand, controllerLeaseInstructions, installReportProtocol, refreshControllerOrchestration, writeControllerBootstrap } from './orchestration/controller-session.js';
 import type { AgentRole } from './domain/types.js';
@@ -29,7 +31,7 @@ import { buildBindingEvidence, captureRuntimeBindings, compareBindingGraphs, cre
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
 const reportCommands = ['report-init', 'evidence-add', 'report-check', 'report-finalize'];
-const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|refresh-controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|source-preflight|source-audit|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa';
+const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|refresh-controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|source-preflight|source-audit|binding-checklist|requeue-binding-writer|runtime-binding-capture|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -209,7 +211,7 @@ async function main() {
   const resources = resolve(stateRoot, 'resources', 'tasks', id ?? '');
   const intake = resolve(resources, 'intake');
   const round = Number(values.round ?? second ?? 1);
-  if ([...reportCommands, 'dispatch', 'repair', 'record-sessions', 'handoff-check', 'collect', 'verdict', 'agent-lock', 'controller-lock', 'controller-unlock', 'workspace-check'].includes(command) &&
+  if ([...reportCommands, 'dispatch', 'repair', 'record-sessions', 'handoff-check', 'collect', 'verdict', 'agent-lock', 'controller-lock', 'controller-unlock', 'workspace-check', 'runtime-binding-capture', 'requeue-binding-writer'].includes(command) &&
       (!Number.isSafeInteger(round) || round < 1)) throw new Error('Round must be a positive integer.');
   if (values.diagnose && command !== 'source-audit') throw new Error('--diagnose is only supported by source-audit.');
   const auditDiagnostic = command === 'source-audit' && values.diagnose;
@@ -217,7 +219,7 @@ async function main() {
   const adapter = ['dispatch', 'repair', 'retry-blocked', 'integrate', 'handoff-check'].includes(command) ? makeAdapter(adapterName, resources) : undefined;
   const database = resolve(stateRoot, 'state/loop.db');
   const db = (() => {
-    try { return openDatabase(database, reportCommands.includes(command) || !!refreshSources || !!auditDiagnostic); }
+    try { return openDatabase(database, reportCommands.includes(command) || !!refreshSources || !!auditDiagnostic || command === 'binding-checklist'); }
     catch (error) { throw explainDatabaseError(error, database); }
   })();
   try {
@@ -289,6 +291,14 @@ async function main() {
       "SELECT 1 FROM agent_runs WHERE round_id=? AND role='integrator'"
     ).get(`${taskId}-round-${number}`);
     const handoffContext = (number: number) => ({ taskId, round: number, resources, contract: contractFor(db, resources, taskId) });
+    if (command === 'binding-checklist') return print(bindingChecklist(handoffContext(round)));
+    if (command === 'requeue-binding-writer') {
+      guardTaskWorkspace(db, taskId, sessionPath);
+      if (!values.session) throw new Error('Provide the stopped session ID with --session.');
+      const context = handoffContext(round);
+      requeueBindingWriter(db, context, String(values.session));
+      return print(handoffLaunch(db, context));
+    }
     if (auditDiagnostic) {
       if (!Number.isSafeInteger(round) || round < 1 || round > task.current_round || !task.workspace) {
         throw new Error('Use an existing task round for source-audit --diagnose.');
@@ -505,7 +515,7 @@ async function main() {
       return print(result);
     }
     const prepare = async (number: number, roster: AgentRole[], instruction?: string) => {
-      const contract = roster.includes('integrator') ? undefined : handoffContext(number).contract;
+      const contract = handoffContext(number).contract;
       const controllerLocks = adapterName === 'manual' && isStagedWorkflow(db, taskId, number);
       const batch = await dispatch(db, adapter!, taskId, number, roster, resources, sessionPath, controllerCommand(stateRoot), instruction, contract, controllerLocks);
       return { ...batch, adapter: adapterName,
@@ -513,6 +523,36 @@ async function main() {
           ? { lease_instructions: controllerLeaseInstructions(controllerCommand(stateRoot), taskId, protocol) } : {}),
       };
     };
+    if (command === 'runtime-binding-capture') {
+      const token = values.token;
+      const context = handoffContext(round);
+      const assertCaptureLease = () => {
+        const lease = token && getWorkspaceLock(db, taskId, token);
+        const current = getTask(db, taskId);
+        if (current?.current_round !== round || current.status !== 'EXECUTING' || !current.workspace ||
+            !lease || lease.round !== round || lease.mode !== 'unity' || lease.path !== current.workspace.path) {
+          throw new Error('Runtime capture requires the current Implementer Unity lease.');
+        }
+        assertWorkspace(current.workspace, sessionPath);
+        return lease;
+      };
+      const lease = assertCaptureLease();
+      return print(runRuntimeBindingCapture(db, context, lease.agent_id, () => {
+        assertCaptureLease();
+        return approvedBindingMap(db, context);
+      }, bindingIds => {
+        const diagnostic = diagnoseBindings(db, context);
+        if (!('bindings' in diagnostic)) throw new Error(diagnostic.errors.join(' ') || 'Runtime binding diagnostic is unavailable.');
+        const sources = new Map(diagnostic.bindings.map(row => [row.id, row.serialized]));
+        return Object.fromEntries(bindingIds.map(id => {
+          const source = sources.get(id);
+          if (!source || !source.ok) {
+            throw new Error(`Runtime source precheck failed for ${id}: ${source?.reason ?? diagnostic.errors.join(' ')}`);
+          }
+          return [id, source.expected];
+        }));
+      }));
+    }
     if (command === 'source-audit') {
       return print({ status: 'READY', evidence: auditBindings(db, handoffContext(round)) });
     }
@@ -677,7 +717,7 @@ async function main() {
       }
       const existing = db.prepare("SELECT id FROM agent_runs WHERE round_id=? AND role='integrator'").get(`${taskId}-round-${task.current_round}`);
       return print(await prepare(existing ? task.current_round : task.current_round + 1, ['integrator'],
-        'Finalize the candidate on the shared checkout under your write lock. Do not merge or switch branches. Run every contract validation command exactly as listed, within its timeout, and save its exit code, duration and log. Verify every required acceptance criterion. In acceptance_results map each required criterion ID to status and evidence_path. In evidence_requirements map the exact required_evidence strings to actual paths. Put those artifacts in evidence too. Return FAIL or BLOCKED when verification does not pass. Write the report before releasing the lock.'));
+        'Finalize the candidate on the shared checkout under your write lock. Do not merge or switch branches. Run contract validation commands exactly as listed, within their timeouts, and save exit codes, durations and logs. For a mapped runtime candidate, the Controller reuses its registered runtime-binding-capture evidence on the same checkout. Verify every required acceptance criterion. In acceptance_results map each required criterion ID to status and evidence_path. In evidence_requirements map the exact required_evidence strings to actual paths. Put those artifacts in evidence too. Return FAIL or BLOCKED when verification does not pass. Write the report before releasing the lock.'));
     }
     if (command === 'verify') {
       if (protocol && ['INTEGRATING', 'VERIFYING'].includes(task.status)) {

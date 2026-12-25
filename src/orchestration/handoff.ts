@@ -1,28 +1,32 @@
 import { diagnoseSourceBindings, effectiveTargetPaths, prepareSources, verifySourceBindings } from '../resources/asset-source.js';
+import { acceptedRuntimeCapture } from '../assets/runtime-binding-capture.js';
+import { bindingChecklist, BindingGateError, validateBindingMap } from '../resources/binding-map.js';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { posix, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendEvent } from '../state/events.js';
 import { getTask } from '../state/state-machine.js';
-import { implementationPlanSchema, assetUsageManifestSchema, type TaskContract, type ImplementationPlan } from '../validation/schemas.js';
+import { implementationPlanSchema, assetUsageManifestSchema, type TaskContract, type ImplementationPlan, type BindingMap } from '../validation/schemas.js';
 import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
 import { contractDigest } from './finalize.js';
 import { reportProtocolEnabled, requireFinalizedReport } from './report-protocol.js';
 import { calculateVerdict, readRunReport, resourceFile, type ReportRun } from './verdict.js';
 import { validateVisualQaCaseArtifact, visualQaRequired } from '../visual-qa.js';
-import { validateUsageGraph, createBindingReport } from '../assets/usage-scanner.js';
+import { scanRuntimeUsage, validateUsageGraph, createBindingReport } from '../assets/usage-scanner.js';
 
 type Stage = 'PLAN' | 'IMPLEMENT' | 'QA' | 'COLLECT';
 type Gate = 'PLAN' | 'IMPLEMENT';
 type Status = 'READY' | 'WAITING' | 'REWORK' | 'BLOCKED';
 type Run = ReportRun & { status: string };
 type ReportEntry = Pick<ReturnType<typeof readRunReport>, 'report' | 'evidence'>;
-type Result = { stage: Stage; status: Status; reason?: string; agent_id?: string };
+type Result = { stage: Stage; status: Status; reason?: string; agent_id?: string; issues?: BindingGateError['issues'] };
 type Receipt = {
   round: number; stage: Gate; agent_id: string; digest: string; revision: number;
   report_path: string; report_sha256: string; fingerprint: string;
   plan_path: string; plan_sha256: string; status: Status;
+  binding_map_path?: string; binding_map_sha256?: string; checklist_sha256?: string;
+  binding_checkout_fingerprint?: string;
 };
 type SlotContext = { taskId: string; round: number; resources: string };
 type Context = SlotContext & { contract: TaskContract };
@@ -72,14 +76,67 @@ function sameReport(db: DatabaseSync, c: Context, accepted: Receipt) {
   } catch { return false; }
 }
 
+function bindingApproval(c: Context, accepted: Receipt) {
+  const plan = implementationPlanSchema.parse(fileJson(c.resources, accepted.plan_path));
+  return validateBindingMap(c, plan, resourceFile(c.resources, accepted.plan_path).path, accepted);
+}
+
+function assertBindingCheckout(db: DatabaseSync, c: Context) {
+  const workspace = getTask(db, c.taskId)?.workspace;
+  if (!workspace || realpathSync(workspace.path) !== realpathSync(c.contract.repository.path)) {
+    throw new BindingGateError('BLOCKED', [{ code: 'CHECKOUT_UNAVAILABLE', reason: 'Contract checkout differs from the Controller workspace.' }]);
+  }
+}
+
 function validPlan(db: DatabaseSync, c: Context, accepted?: Receipt): accepted is Receipt {
-  return accepted?.status === 'READY' && currentFile(c.resources, accepted.plan_path, accepted.plan_sha256) &&
-    sameReport(db, c, accepted);
+  if (accepted?.status !== 'READY' || !currentFile(c.resources, accepted.plan_path, accepted.plan_sha256) ||
+      !sameReport(db, c, accepted)) return false;
+  try {
+    if (bindingApproval(c, accepted)) assertBindingCheckout(db, c);
+    return true;
+  } catch { return false; }
+}
+
+export function approvedBindingMap(db: DatabaseSync, c: Context, requireWriter = true) {
+  const { plan, writer } = roundView(db, c);
+  if (!validPlan(db, c, plan) || (requireWriter &&
+      (!writer?.session_id || !wasDispatched(db, c, writer, plan)))) {
+    throw new Error('Binding operation requires the current approved plan and Implementer session.');
+  }
+  const accepted = bindingApproval(c, plan);
+  if (!accepted) throw new Error('The approved plan has no binding map.');
+  return {
+    map: accepted.map, sha256: accepted.approval.binding_map_sha256,
+    checkout_fingerprint: bindingFingerprint(db, c),
+    states: Object.fromEntries(bindingChecklist(c).usages.map(usage => [usage.usage_id, usage.state ?? ''])),
+  };
+}
+
+function auditContext(db: DatabaseSync, c: Context, receipt: Receipt) {
+  const plan = implementationPlanSchema.parse(fileJson(c.resources, receipt.plan_path));
+  const bindingApproval = receipt.binding_map_sha256
+    ? { ...approvedBindingMap(db, c, false), registration: acceptedRuntimeCapture(db, c) } : undefined;
+  return { ...c, plan, bindingApproval };
+}
+
+function unsupportedBindingWorkflow(c: Context) {
+  try {
+    if (!bindingChecklist(c).required) return undefined;
+    return 'Required Unity bindings need the staged Planner and Implementer workflow. This round cannot authorize a legacy writer or Integrator.';
+  } catch (error) {
+    return 'Binding checklist is unavailable: ' + String(error);
+  }
+}
+
+function bindingFingerprint(db: DatabaseSync, c: Context) {
+  return workspaceFingerprint(getTask(db, c.taskId)!.workspace!, ['.']);
 }
 
 function validWriter(db: DatabaseSync, c: Context, plan: Receipt, accepted?: Receipt): accepted is Receipt {
   return accepted?.status === 'READY' && accepted.plan_sha256 === plan.plan_sha256 &&
-    sameReport(db, c, accepted) && accepted.fingerprint === fingerprint(db, c);
+    accepted.binding_map_sha256 === plan.binding_map_sha256 && accepted.checklist_sha256 === plan.checklist_sha256 &&
+    sameReport(db, c, accepted) && accepted.fingerprint === fingerprint(db, c) &&
+    (!plan.binding_map_sha256 || accepted.binding_checkout_fingerprint === bindingFingerprint(db, c));
 }
 
 function roundView(db: DatabaseSync, c: Context) {
@@ -92,16 +149,74 @@ function roundView(db: DatabaseSync, c: Context) {
   return { slots, planner, writer, plan, implementation, qa };
 }
 
+function dispatchedBindingVersion(db: DatabaseSync, c: SlotContext, agentId: string) {
+  const event = db.prepare(`SELECT payload FROM events WHERE task_id=? AND event_type='HANDOFF_WRITER_DISPATCH'
+    AND json_extract(payload,'$.round')=? AND json_extract(payload,'$.agent_id')=? ORDER BY id DESC LIMIT 1`)
+    .get(c.taskId, c.round, agentId);
+  return event && JSON.parse(String(event.payload));
+}
+
+function wasDispatched(db: DatabaseSync, c: Context, writer: Run, plan: Receipt) {
+  if (!plan.binding_map_sha256) return true;
+  const issued = dispatchedBindingVersion(db, c, writer.agent_id);
+  return issued?.plan_sha256 === plan.plan_sha256 && issued?.binding_map_sha256 === plan.binding_map_sha256 &&
+    issued?.checklist_sha256 === plan.checklist_sha256;
+}
+
+export function recordBindingDispatch(db: DatabaseSync, c: SlotContext, agentId: string,
+  approval: NonNullable<ReturnType<typeof bindingDispatch>>) {
+  const payload = { round: c.round, agent_id: agentId, ...approval };
+  if (JSON.stringify(payload) !== JSON.stringify(dispatchedBindingVersion(db, c, agentId))) {
+    appendEvent(db, c.taskId, 'HANDOFF_WRITER_DISPATCH', payload);
+  }
+}
+
+export function requeueBindingWriter(db: DatabaseSync, c: Context, session: string) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const task = getTask(db, c.taskId);
+    const { writer, plan } = roundView(db, c);
+    if (task?.status !== 'EXECUTING' || task.current_round !== c.round || !writer?.session_id ||
+        writer.session_id !== session || slotHeld(db, c, writer)) {
+      throw new Error('Confirm the stopped Implementer session ID after releasing its lease.');
+    }
+    if (!validPlan(db, c, plan) || !plan.binding_map_sha256 || wasDispatched(db, c, writer, plan)) {
+      throw new Error('Requeue requires a newly approved mapping that supersedes the recorded writer assignment.');
+    }
+    if (roundView(db, c).qa.some(run => run.session_id)) {
+      throw new Error('A QA session has already started. Use a new reviewed round.');
+    }
+    appendEvent(db, c.taskId, 'HANDOFF_WRITER_CLOSED', { round: c.round, agent_id: writer.agent_id, session_id: session });
+    db.prepare("UPDATE agent_runs SET session_id=NULL,status='QUEUED',updated_at=? WHERE id=?")
+      .run(new Date().toISOString(), writer.id);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 function stageView(db: DatabaseSync, c: Context) {
   const view = roundView(db, c);
   const { planner, writer, qa, plan, implementation } = view;
-  if (view.slots.some(run => run.role === 'integrator')) return { ...view, stage: 'COLLECT' as const, permitted: view.slots };
-  const mutable = plan?.status !== 'READY';
+  if (view.slots.some(run => run.role === 'integrator')) {
+    try { assertIntegrationBindings(db, c); }
+    catch (error) { return { ...view, stage: 'PLAN' as const, permitted: [], reason: String(error) }; }
+    return { ...view, stage: 'COLLECT' as const, permitted: view.slots };
+  }
+  const hadAcceptedPlan = plan?.status === 'READY';
   if (!validPlan(db, c, plan)) {
-    return { ...view, stage: 'PLAN' as const, permitted: planner && mutable ? [planner] : [] };
+    const reason = hadAcceptedPlan && writer?.session_id && slotHeld(db, c, writer)
+      ? 'The accepted plan or mapping changed. Close the issued Implementer lease before returning to PLAN.'
+      : undefined;
+    if (reason) return { ...view, stage: 'PLAN' as const, permitted: [], reason };
+    return { ...view, stage: 'PLAN' as const, permitted: planner ? [planner] : [] };
   }
   if (!validWriter(db, c, plan, implementation)) {
     const pending = { ...view, stage: 'IMPLEMENT' as const, permitted: writer ? [writer] : [] };
+    if (writer?.session_id && !wasDispatched(db, c, writer, plan)) {
+      return { ...pending, permitted: [], reason: 'Stop the superseded Implementer session in Kepler, release its lease, then run requeue-binding-writer with its session ID.' };
+    }
     if (!writer || writer.session_id) return pending;
     let reason: string | undefined;
     try {
@@ -201,8 +316,12 @@ function qaView(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }, 
 
 function slotView(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }) {
   const slots = runs(db, c);
+  if (c.contract) {
+    if (isStagedWorkflow(db, c.taskId, c.round)) return stageView(db, { ...c, contract: c.contract });
+    const reason = unsupportedBindingWorkflow({ ...c, contract: c.contract });
+    if (reason) return { stage: 'PLAN' as const, permitted: [], reason };
+  }
   if (slots.some(run => run.role === 'integrator')) return { stage: 'COLLECT' as const, permitted: slots };
-  if (c.contract && isStagedWorkflow(db, c.taskId, c.round)) return stageView(db, { ...c, contract: c.contract });
   for (const run of slots.filter(run => run.role === 'planner' || run.role === 'implementer')
     .sort((a, b) => a.role === b.role ? 0 : a.role === 'planner' ? -1 : 1)) {
     const pending = progress(db, c, run, run.role === 'planner' ? 'PLAN' : 'IMPLEMENT');
@@ -253,7 +372,7 @@ function inScope(path: string, targets: string[]) {
   });
 }
 
-function requiredChecks(db: DatabaseSync, c: Context, plan: ImplementationPlan) {
+function requiredChecks(db: DatabaseSync, c: Context, plan: ImplementationPlan, map?: BindingMap) {
   const checks = plan.checks.filter(check => check.stage === 'self_check');
   if (c.round === 1) return checks;
   // Narrow a repair only when every failed finding names a known criterion.
@@ -279,7 +398,22 @@ function requiredChecks(db: DatabaseSync, c: Context, plan: ImplementationPlan) 
     }
   } catch { return checks; }
   if ([...ids].some(id => !checks.some(check => check.acceptance_ids.includes(id)))) return checks;
-  return checks.filter(check => check.acceptance_ids.some(id => ids.has(id)));
+  const pinnedChecks = new Set(plan.asset_plan?.map(item => item.behavior_check_id));
+  for (const binding of map?.bindings ?? []) {
+    const step = binding.target.kind === 'create' ? binding.target.creation : binding.verification.edit;
+    if (step) pinnedChecks.add(step.self_check_id);
+  }
+  return checks.filter(check => pinnedChecks.has(check.id) || check.acceptance_ids.some(id => ids.has(id)));
+}
+
+export function bindingDispatch(db: DatabaseSync, c: Context, role: string) {
+  if (role !== 'implementer') return;
+  const { plan } = roundView(db, c);
+  if (!validPlan(db, c, plan)) throw new Error('Implementer dispatch requires the current PLAN receipt.');
+  return plan.binding_map_path ? {
+    plan_path: plan.plan_path, plan_sha256: plan.plan_sha256, binding_map_path: plan.binding_map_path,
+    binding_map_sha256: plan.binding_map_sha256, checklist_sha256: plan.checklist_sha256,
+  } : undefined;
 }
 
 export function handoffInstruction(db: DatabaseSync, c: Context, run: { role: string; report_path: string }) {
@@ -290,14 +424,17 @@ export function handoffInstruction(db: DatabaseSync, c: Context, run: { role: st
     `Write the implementation plan at ${planPath(run.report_path)} using ${resolve(c.resources, 'workflow/implementation-plan.schema.json')}.`,
     `Set contract_sha256 to ${contractDigest(c.contract)}. Include the UI entry point, scope, steps, what to preserve, design references, asset notes and checks.`,
     'Cover each required acceptance criterion; explain any criterion left entirely to independent QA.',
+    `Run binding-checklist ${c.taskId} to list the required usage IDs. With required usages, write ${planPath(run.report_path).replace(/\.plan\.json$/, '.bindings.json')} using ${resolve(c.resources, 'workflow/binding-map.schema.json')} and set binding_map_path in the plan. Register both files as log evidence.`,
     'List the plan in this run report as log evidence. Submit PASS only with a complete plan, then release your lock.',
   ].join(' ');
   const plan = receipt(db, c, 'PLAN', true);
   const links = plan ? `Read accepted plan ${plan.plan_path} (SHA-256 ${plan.plan_sha256}) and Planner report ${plan.report_path}.` : '';
   if (run.role === 'implementer') {
-    const checks = plan ? requiredChecks(db, c, implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path))) : [];
+    const checks = plan ? requiredChecks(db, c, implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)),
+      bindingApproval(c, plan)?.map) : [];
     return [
     links,
+    plan?.binding_map_path ? `Use binding map ${plan.binding_map_path} (SHA-256 ${plan.binding_map_sha256}). Set binding_map_sha256 on the report. For runtime bindings coordinate the approved runtime-binding-capture command with the Controller before source-audit.` : '',
     `Read ${resolve(c.resources, 'intake/figma-resource-manifest.json')}. For required assets run source-audit ${c.taskId} --round ${c.round} after binding, then register the returned evidence paths as report evidence. Use --task and --asset-id with the task controller root and checkout for all source asset commands. Import NOT_FOUND only to the prepared destination reported by asset-resolve.`,
     'Open the design references linked from the accepted plan before editing. Implement only the approved scope. Obtain a Unity lock before using the Unity Editor or Unity MCP.',
     `Run these required self_checks on the actual application flow: ${checks.map(check => check.id).join(', ')}. Fix in-scope failures in this session and rerun the affected checks.`,
@@ -325,7 +462,7 @@ function snapshot(db: DatabaseSync, c: Context, run: Run, checkFingerprint: bool
   return proof as { fingerprint: string; report_sha256: string; qa_basis?: string };
 }
 
-function validatePlan(c: Context, run: ReportRun, entry: ReportEntry) {
+function validatePlan(db: DatabaseSync, c: Context, run: ReportRun, entry: ReportEntry) {
   const path = planPath(run.report_path);
   const file = resourceFile(c.resources, path);
   const plan = implementationPlanSchema.parse(fileJson(c.resources, path));
@@ -333,11 +470,21 @@ function validatePlan(c: Context, run: ReportRun, entry: ReportEntry) {
   if (existsSync(usagePath)) {
     const manifest = assetUsageManifestSchema.parse(fileJson(c.resources, usagePath));
     if (manifest.task_id !== c.taskId) throw new Error('Asset Usage Manifest task does not match contract.');
+    for (const asset of manifest.assets) {
+      if (!asset.required || !['CONTENT_PLACEHOLDER', 'EXTERNAL_RUNTIME_ASSET'].includes(asset.usage_policy)) continue;
+      const planned = plan.asset_plan?.find(item => item.asset_id === asset.asset_id);
+      if (!asset.replacement?.path || planned?.replacement?.path !== asset.replacement.path ||
+          planned.replacement.kind !== asset.replacement.kind ||
+          !plan.checks.some(check => check.id === planned.behavior_check_id && check.stage === 'self_check')) {
+        throw new Error(`Required runtime content needs its approved replacement source and a behavior self-check: ${asset.asset_id}`);
+      }
+    }
     if (plan.asset_plan) {
       const ids = new Set(manifest.assets.map(a => a.asset_id));
       for (const item of plan.asset_plan) {
         if (!ids.has(item.asset_id)) throw new Error(`Plan references asset outside manifest: ${item.asset_id}`);
-        if (item.usage_policy === 'IMPLEMENTATION_REQUIRED' && !item.runtime_target) throw new Error(`Required asset needs runtime target: ${item.asset_id}`);
+        const approved = manifest.assets.find(asset => asset.asset_id === item.asset_id)!;
+        if (approved.usage_policy !== item.usage_policy || approved.required !== item.required) throw new Error(`Asset policy differs from Intake: ${item.asset_id}`);
       }
     }
   }
@@ -367,15 +514,25 @@ function validatePlan(c: Context, run: ReportRun, entry: ReportEntry) {
       throw new Error(`Required criterion ${criterion.id} needs a check and a reason if it is left to independent QA.`);
     }
   }
-  return { plan_path: path, plan_sha256: digestFile(file.physical) };
+  const mapping = validateBindingMap(c, plan, file.path);
+  if (mapping) {
+    assertBindingCheckout(db, c);
+    if (!entry.evidence.some(item => item.type === 'log' && item.path === mapping.approval.binding_map_path)) {
+      throw new Error('Planner report must register the binding map as log evidence.');
+    }
+  }
+  return { plan_path: path, plan_sha256: digestFile(file.physical), ...mapping?.approval };
 }
 
 function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: ReportEntry, accepted: Receipt, requirePass = true) {
   const plan = implementationPlanSchema.parse(fileJson(c.resources, accepted.plan_path));
   if (entry.report.plan_sha256 !== accepted.plan_sha256) throw new Error('Implementer report does not match the accepted plan digest.');
-  const sourceEvidence = requirePass ? verifySourceBindings({ ...c, plan }, c.round, entry.evidence) : [];
+  if (entry.report.binding_map_sha256 !== accepted.binding_map_sha256) {
+    throw new Error('Implementer report does not match the accepted binding map digest.');
+  }
+  const sourceEvidence = requirePass ? verifySourceBindings(auditContext(db, c, accepted), c.round, entry.evidence) : [];
   const usagePath = resolve(c.resources, 'intake/asset-usage-manifest.json');
-  if (existsSync(usagePath)) {
+  if (requirePass && existsSync(usagePath)) {
     const manifest = assetUsageManifestSchema.parse(fileJson(c.resources, usagePath));
     const provenance = resolve(c.resources, 'intake/asset-source-provenance.json');
     const verified = sourceEvidence.length ? fileJson(c.resources, provenance).assets : [];
@@ -385,25 +542,44 @@ function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: Rep
       return { asset_id: asset.asset_id, usage_policy: asset.usage_policy, required: asset.required,
         project_asset: projectAsset, project_path: projectAsset?.path, expected_usage: asset.expected_usage, replacement: asset.replacement };
     });
-    const graph = validateUsageGraph(c.contract.repository.path, usageAssets);
-    if (!graph.valid) throw new Error(`Asset usage graph failed: ${graph.failures.join('; ')}`);
+    if (accepted.binding_map_sha256) {
+      const prohibited = usageAssets.filter(asset => ['REFERENCE_ONLY', 'FORBIDDEN_RUNTIME'].includes(asset.usage_policy) &&
+        asset.project_asset?.path);
+      if (prohibited.length) {
+        const scanned = scanRuntimeUsage(c.contract.repository.path, prohibited);
+        const forbidden = scanned.runtime.filter(item => item.status === 'FORBIDDEN');
+        if (forbidden.length || scanned.diagnostics.length) {
+          throw new Error(`Prohibited asset usage check failed: ${[...scanned.diagnostics, ...forbidden.map(item => item.asset_id)].join(', ')}`);
+        }
+      }
+    } else {
+      const graph = validateUsageGraph(c.contract.repository.path, usageAssets);
+      if (!graph.valid) throw new Error(`Asset usage graph failed: ${graph.failures.join('; ')}`);
+    }
     const bindingPath = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, 'asset-bindings.json');
     mkdirSync(resolve(bindingPath, '..'), { recursive: true });
-    if (!verified.length) {
+    if (!accepted.binding_map_sha256 && !verified.length) {
       const generated = createBindingReport(c.taskId, usagePath, c.contract.repository.path, usageAssets);
       writeFileSync(bindingPath, JSON.stringify(generated, null, 2));
     }
     const registered = entry.report.evidence.some(item => resourceFile(c.resources, item.path).path === resourceFile(c.resources, bindingPath).path);
     if (!registered) throw new Error('Implementer report must register generated asset-bindings.json evidence.');
-    for (const asset of manifest.assets.filter(a => a.usage_policy === 'IMPLEMENTATION_REQUIRED')) {
+    for (const asset of manifest.assets.filter(a => !accepted.binding_map_sha256 && a.usage_policy === 'IMPLEMENTATION_REQUIRED')) {
       const binding = entry.report.asset_bindings?.filter(item => item.asset_id === asset.asset_id && item.status === 'USED') ?? [];
       if (binding.length !== 1 || !binding[0].evidence_path) throw new Error(`Missing approved asset binding: ${asset.asset_id}`);
+    }
+  }
+  const map = accepted.binding_map_sha256 ? bindingApproval(c, accepted)?.map : undefined;
+  if (map) {
+    const mappedPaths = new Set(map.bindings.map(item => item.target.path));
+    if (entry.report.changed_files.some(path => mappedPaths.has(path) && !inScope(path, plan.target_paths))) {
+      throw new Error('Implementer modified a mapped target outside the approved plan scope.');
     }
   }
   const targets = effectiveTargetPaths(c.resources, c.contract);
   if (entry.report.changed_files.some(path => !inScope(path, targets))) throw new Error('Implementer reported changes outside approved scope.');
   const checks = entry.report.self_checks ?? [];
-  const expected = requiredChecks(db, c, plan);
+  const expected = requiredChecks(db, c, plan, map);
   if (new Set(checks.map(check => check.id)).size !== checks.length || checks.some(check => !expected.some(item => item.id === check.id))) {
     throw new Error('Duplicate or unknown self-check ID.');
   }
@@ -429,37 +605,59 @@ function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: Rep
 export function refreshPreparedSources(db: DatabaseSync, c: Context, agentId: string) {
   const { plan, writer, implementation } = roundView(db, c);
   if (writer?.agent_id !== agentId || !writer.session_id || implementation?.round === c.round ||
-      !validPlan(db, c, plan)) throw new Error('Source refresh requires the current Implementer and an accepted plan before implementation handoff.');
-  const binding = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, 'asset-bindings.json');
-  if (existsSync(binding)) throw new Error('Source bindings already exist for this round; refresh in a new implementation round.');
+      !validPlan(db, c, plan) || !wasDispatched(db, c, writer, plan)) throw new Error('Source refresh requires the current Implementer and an accepted plan before implementation handoff.');
+  const binding = `evidence/round-${String(c.round).padStart(3, '0')}/asset-bindings.json`;
+  if (existsSync(resolve(c.resources, binding)) && (!plan.binding_map_sha256 ||
+      fileJson(c.resources, binding).binding_map_sha256 === plan.binding_map_sha256)) {
+    throw new Error('Source bindings already exist for this approval; refresh in a new implementation round.');
+  }
   return prepareSources({ ...c, plan: implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)) });
 }
 
 export function diagnoseBindings(db: DatabaseSync, c: Context) {
-  const { plan } = roundView(db, c);
+  const { plan, planner } = roundView(db, c);
+  const previous = plan;
   if (!validPlan(db, c, plan)) {
-    return diagnoseSourceBindings(c, c.round, ['No valid accepted plan for this round']);
+    const diagnostic = diagnoseSourceBindings(c, c.round, ['No valid accepted plan for this round']);
+    const candidate = planner ? planPath(planner.report_path) : previous?.plan_path;
+    if (candidate && existsSync(resolve(c.resources, candidate))) {
+      try {
+        const plan = implementationPlanSchema.parse(fileJson(c.resources, candidate));
+        validateBindingMap(c, plan, resourceFile(c.resources, candidate).path, previous?.status === 'READY' ? previous : undefined);
+      } catch (error) {
+        if (error instanceof BindingGateError) {
+          return { ...diagnostic, mapping_gate: { status: error.status, plan_path: candidate, issues: error.issues } };
+        }
+        diagnostic.errors.push(String(error));
+      }
+    }
+    return diagnostic;
   }
-  let accepted: ImplementationPlan;
-  try { accepted = implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)); }
+  try { return diagnoseSourceBindings(auditContext(db, c, plan), c.round); }
   catch (error) {
     return diagnoseSourceBindings(c, c.round, ['Cannot read the accepted plan: ' + String(error)]);
   }
-  return diagnoseSourceBindings({ ...c, plan: accepted }, c.round);
 }
 
 export function auditBindings(db: DatabaseSync, c: Context) {
   const { plan, writer } = roundView(db, c);
-  if (!writer?.session_id || !validPlan(db, c, plan)) throw new Error('Source audit requires an active Implementer and approved plan.');
-  return verifySourceBindings({ ...c, plan: implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)) }, c.round);
+  if (!writer?.session_id || !validPlan(db, c, plan) || !wasDispatched(db, c, writer, plan) ||
+      (plan.binding_map_sha256 && !slotHeld(db, c, writer))) {
+    throw new Error('Source audit requires the active Implementer lease for this approved plan.');
+  }
+  return verifySourceBindings(auditContext(db, c, plan), c.round);
 }
 
 export function validateStagedReport(db: DatabaseSync, c: Context, run: ReportRun, entry: ReportEntry) {
-  if (run.role === 'planner' && entry.report.status === 'PASS') validatePlan(c, run, entry);
+  if (run.role === 'planner' && entry.report.status === 'PASS') validatePlan(db, c, run, entry);
   if (run.role !== 'implementer') return;
-  const plan = roundView(db, c).plan;
+  const { plan, writer } = roundView(db, c);
+  if (!validPlan(db, c, plan) && entry.report.status === 'BLOCKED') return;
   if (!validPlan(db, c, plan) || entry.report.plan_sha256 !== plan.plan_sha256) {
     throw new Error('Implementer report does not match the accepted plan digest.');
+  }
+  if (entry.report.status === 'PASS' && (!writer || !wasDispatched(db, c, writer, plan))) {
+    throw new Error('Implementer session belongs to a superseded binding assignment.');
   }
   if (!entry.report.self_checks) throw new Error('Implementer report requires self_checks.');
   validateChecks(db, c, run, entry, plan, entry.report.status === 'PASS');
@@ -506,6 +704,7 @@ export function checkHandoff(db: DatabaseSync, c: Context): Result {
     };
     if (!isStagedWorkflow(db, c.taskId, c.round)) {
       const view = slotView(db, c);
+      if ('reason' in view && view.reason) return finish({ stage: view.stage, status: 'BLOCKED', reason: view.reason });
       return finish('pending' in view && view.pending ? view.pending : { stage: 'COLLECT', status: 'READY' });
     }
     let view = stageView(db, c);
@@ -549,16 +748,26 @@ export function checkHandoff(db: DatabaseSync, c: Context): Result {
             round: c.round, stage, agent_id: run.agent_id, digest: entry.digest, revision: entry.revision,
             report_path: run.report_path, report_sha256: proof.report_sha256, fingerprint: proof.fingerprint,
             plan_path: view.plan?.plan_path ?? planPath(run.report_path), plan_sha256: view.plan?.plan_sha256 ?? '',
-            status,
+            status, ...(stage === 'IMPLEMENT' && view.plan ? { binding_map_path: view.plan.binding_map_path,
+              binding_map_sha256: view.plan.binding_map_sha256, checklist_sha256: view.plan.checklist_sha256 } : {}),
           };
           if (status !== 'READY') {
             const failures = selfChecks.filter(item => item.status !== 'PASS').map(item => `${item.id}: ${item.reason ?? item.status}`);
             result = stop(status, [entry.report.summary, ...failures].join(' '));
-          } else if (stage === 'PLAN') Object.assign(attempt, validatePlan(c, run, entry));
-          else validateChecks(db, c, run, entry, view.plan!);
+          } else if (stage === 'PLAN') Object.assign(attempt, validatePlan(db, c, run, entry));
+          else {
+            const candidate = view.plan?.binding_map_sha256 ? bindingFingerprint(db, c) : undefined;
+            validateChecks(db, c, run, entry, view.plan!);
+            if (candidate) {
+              if (!validPlan(db, c, view.plan) || bindingFingerprint(db, c) !== candidate) throw new Error('Checkout changed during binding verification.');
+              attempt.binding_checkout_fingerprint = candidate;
+            }
+          }
         } catch (error) {
-          result = stop('REWORK', error instanceof Error ? error.message : String(error));
-          if (attempt) attempt.status = 'REWORK';
+          const status = error instanceof BindingGateError ? error.status : 'REWORK';
+          result = stop(status, error instanceof Error ? error.message : String(error));
+          if (error instanceof BindingGateError) result.issues = error.issues;
+          if (attempt) attempt.status = status;
         }
         if (attempt && JSON.stringify(attempt) !== JSON.stringify(receipt(db, c, stage))) {
           appendEvent(db, c.taskId, 'HANDOFF_RECEIPT', attempt);
@@ -598,6 +807,35 @@ export function qaBasis(db: DatabaseSync, c: Context) {
 
 function handoffBasis(plan: Receipt, implementation: Receipt) {
   return createHash('sha256').update(JSON.stringify([plan, implementation])).digest('hex');
+}
+
+export function mappedReviewSummary(db: DatabaseSync, c: Context) {
+  const { plan, implementation } = roundView(db, c);
+  if (!validPlan(db, c, plan) || !plan.binding_map_sha256 || !validWriter(db, c, plan, implementation)) return;
+  const path = `evidence/round-${String(implementation.round).padStart(3, '0')}/asset-bindings.json`;
+  const artifact = fileJson(c.resources, path);
+  if (artifact.schema_version === 2 && artifact.binding_map_sha256 === plan.binding_map_sha256 &&
+      artifact.checkout_fingerprint === implementation.binding_checkout_fingerprint) return artifact.summary;
+}
+
+export function assertIntegrationBindings(db: DatabaseSync, c: Context, verify = false) {
+  if (!bindingChecklist(c).required) return;
+  const reviewed = { ...c, round: c.round - 1 };
+  const { plan, implementation } = roundView(db, reviewed);
+  if (!validPlan(db, reviewed, plan) || !plan.binding_map_sha256 ||
+      !validWriter(db, reviewed, plan, implementation)) {
+    throw new Error('Integration requires the approved mapping and the same candidate reviewed by QA.');
+  }
+  assertHandoffCollect(db, reviewed);
+  const context = auditContext(db, reviewed, plan);
+  if (verify) {
+    const run = runs(db, { ...reviewed, round: implementation.round })
+      .find(item => item.agent_id === implementation.agent_id);
+    if (!run) throw new Error('Reviewed binding evidence is unavailable.');
+    const entry = releasedReport(db, { ...reviewed, round: implementation.round }, run);
+    verifySourceBindings(context, implementation.round, entry.evidence);
+  }
+  return { runtime: context.bindingApproval?.map.bindings.some(item => item.verification.kind === 'runtime') };
 }
 
 export function assertHandoffCollect(db: DatabaseSync, c: Context) {
