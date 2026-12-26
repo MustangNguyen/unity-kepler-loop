@@ -52,6 +52,12 @@ The full CLI workflow is covered by local tests with simulated Kepler session re
 
 ## UI plan and self-check handoff
 
+See the [proposed Figma-to-UGUI workflow](UI_FIGMA_WORKFLOW_SPEC.md) for design intake, export decisions, hierarchy checks, and existing-scene repair.
+
+Validate the UGUI intake artifacts with `kepler-loop ugui-validate TASK_ID --controller-root CONTROLLER_ROOT`. Run `validate-task` separately for contract readiness and Figma resolution. A Planner can set `ugui_path` to a round-local UGUI plan for PLAN handoff validation, including declared hierarchy, references, bindings and Sliced borders.
+
+Run `kepler-loop ugui-audit TASK_ID --controller-root CONTROLLER_ROOT --project UNITY_PROJECT --ugui-spec PATH` with an audit input declaring `scene` or `prefab`. It checks declared RectTransform anchors and pivot, mask kind and properties, sprite border and Image PPU when import metadata exposes them, serialized reference fileIDs, and prefab instance override records. Runtime-authored nodes require a registered `runtime-ugui.json` artifact pinned to the accepted plan digest and checkout fingerprint. The IMPLEMENT handoff rejects missing, stale or failing UGUI evidence before QA. See the [current audit coverage and format boundaries](UI_FIGMA_WORKFLOW_SPEC.md#0-phạm-vi-đã-tích-hợp).
+
 New tasks bootstrapped with `controller --ui` use staged execution. When `retry-blocked` retries a legacy round with a blocked Implementer, the next round starts with a fresh Planner handoff. The CLI returns the new launchable slots and the commands to record sessions and advance the handoff.
 
 1. **Planner:** record the UI entry point, implementation steps, behavior to preserve, design and asset references, and a checklist. Save the plan in the round’s report directory and link it from the Planner report.
