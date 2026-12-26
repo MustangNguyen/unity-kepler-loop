@@ -322,6 +322,7 @@ export const implementationPlanSchema = z.strictObject({
   asset_notes: z.array(nonempty),
   asset_plan: z.array(assetPlanEntrySchema).optional(),
   binding_map_path: nonempty.optional(),
+  ugui_path: nonempty.optional(),
   checks: z.array(planCheckSchema).min(1),
 });
 

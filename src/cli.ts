@@ -28,10 +28,13 @@ import { readFileSync as readBytes } from 'node:fs';
 import { validateVisualQaCaseArtifact, visualQaBatch, visualQaGate, visualQaPreflight, visualQaRequired, visualQaStatus, runVisualQaCompare } from './visual-qa.js';
 import { loadUsageManifest, validateUsageGraph, scanRuntimeUsage, createBindingReport } from './assets/usage-scanner.js';
 import { buildBindingEvidence, captureRuntimeBindings, compareBindingGraphs, createBaseline, gateBindingEvidence, loadBindingRows, serializedBindingInventory, workspaceFingerprint, type BindingExpectation, type BindingEvidence, type RuntimeBinding, type WorkMode } from './assets/binding-framework.js';
+import { validateUguiWorkflowArtifacts } from './resources/ugui-intake.js';
+import { loadUguiPlan, validateUguiPlan } from './resources/ugui-plan.js';
+import { auditUgui, auditUguiPlan } from './assets/ugui-audit.js';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
 const reportCommands = ['report-init', 'evidence-add', 'report-check', 'report-finalize'];
-const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|refresh-controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|source-preflight|source-audit|binding-checklist|requeue-binding-writer|runtime-binding-capture|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa';
+const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|refresh-controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|source-preflight|source-audit|binding-checklist|requeue-binding-writer|runtime-binding-capture|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa|ugui-validate|ugui-audit';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
@@ -39,13 +42,15 @@ async function main() {
   const { positionals: [command, first, second], values } = parseArgs({
     allowPositionals: true, options: {
       prepare: { type: 'boolean' }, diagnose: { type: 'boolean' }, adapter: { type: 'string' }, ticket: { type: 'string' }, round: { type: 'string' },
-      ui: { type: 'boolean' }, help: { type: 'boolean' },
+      ui: { type: 'boolean' }, ugui: { type: 'boolean' }, help: { type: 'boolean' },
       'controller-root': { type: 'string' }, project: { type: 'string' }, file: { type: 'string' }, task: { type: 'string' }, 'asset-id': { type: 'string' }, node: { type: 'string' }, 'file-key': { type: 'string' }, revision: { type: 'string' }, 'workspace-owner': { type: 'string' },
       agent: { type: 'string' }, token: { type: 'string' }, unity: { type: 'boolean' }, catalog: { type: 'string' }, 'mcp-server': { type: 'string' }, 'access-scope': { type: 'string' },
       session: { type: 'string' }, checkout: { type: 'string' }, branch: { type: 'string' }, request: { type: 'string' },
       'report-protocol': { type: 'boolean' }, message: { type: 'string' }, role: { type: 'string' },
       type: { type: 'string' }, path: { type: 'string' }, description: { type: 'string' },
       case: { type: 'string' }, frame: { type: 'string' }, reference: { type: 'string' }, implementation: { type: 'string' }, profile: { type: 'string' }, timeout: { type: 'string' }, output: { type: 'string' }, strict: { type: 'boolean' }, baseline: { type: 'string' }, after: { type: 'string' }, before: { type: 'string' }, 'change-scope': { type: 'string' }, 'work-mode': { type: 'string' }, state: { type: 'string' },
+      'design-survey': { type: 'string' }, 'export-request': { type: 'string' }, 'ugui-spec': { type: 'string' },
+      'runtime-evidence': { type: 'string' },
     },
   });
   const usage = `Usage: kepler-loop <${commands}> [args] [--adapter mock|manual|kepler]`;
@@ -63,6 +68,38 @@ async function main() {
       return print(runVisualQaCompare(stateRoot, taskId, caseId, { reference: values.reference as string | undefined, implementation: values.implementation as string | undefined, round: qaRound, timeoutMs: Number(values.timeout ?? 300000) }));
     }
     throw new Error('Usage: kepler-loop visual-qa preflight|compare|batch|status --task TASK_ID');
+  }
+  if (command === 'ugui-validate') {
+    const taskId = taskIdSchema.parse(values.task ?? first);
+    const taskResources = resolve(stateRoot, 'resources/tasks', taskId);
+    const options = values as Record<string, string | undefined>;
+    const inputPath = (name: string) => options[name] ? resolve(String(options[name])) : resolve(taskResources, 'intake', `${name}.json`);
+    const readOptional = (path: string) => existsSync(path) ? json(path) : undefined;
+    const artifacts = { designSurvey: readOptional(inputPath('design-survey')), exportRequest: readOptional(inputPath('export-request')), uguiSpec: readOptional(inputPath('ugui-spec')) };
+    const missing = Object.entries(artifacts).filter(([, value]) => value === undefined).map(([name]) => `${name} artifact is missing.`);
+    const result = missing.length ? { valid: false, errors: missing, digests: {} } : validateUguiWorkflowArtifacts({ taskId, ...artifacts });
+    if (!result.valid) process.exitCode = 2;
+    return print(result);
+  }
+  if (command === 'ugui-audit') {
+    const taskId = taskIdSchema.parse(values.task ?? first);
+    const taskResources = resolve(stateRoot, 'resources/tasks', taskId);
+    const specPath = values['ugui-spec'] ? resolve(values['ugui-spec']) : resolve(taskResources, 'reports', `round-${String(Number(values.round ?? 1)).padStart(3, '0')}`, 'ugui.json');
+    if (!existsSync(specPath)) throw new Error(`UGUI specification not found: ${specPath}`);
+    const projectRoot = resolve(values.project ?? process.cwd());
+    const spec = JSON.parse(readFileSync(specPath, 'utf8'));
+    const runtimeEvidence = values['runtime-evidence'] ? resolve(values['runtime-evidence']) : undefined;
+    const runtime = runtimeEvidence && existsSync(runtimeEvidence)
+      ? { status: 'PASS' as const, evidence: values['runtime-evidence'] }
+      : runtimeEvidence ? { status: 'BLOCKED' as const, evidence: values['runtime-evidence'], reason: 'Runtime evidence file is missing.' } : undefined;
+    const report = Array.isArray(spec.scene_or_prefabs) && Array.isArray(spec.nodes)
+      ? auditUguiPlan(projectRoot, spec, runtime)
+      : auditUgui(projectRoot, { ...spec, runtime_capture: runtimeEvidence ? { required: true, evidence_path: values['runtime-evidence'] } : spec.runtime_capture }, runtime);
+    const output = values.output ? resolve(values.output) : resolve(taskResources, 'evidence', `round-${String(Number(values.round ?? 1)).padStart(3, '0')}`, 'ugui-audit.json');
+    mkdirSync(resolve(output, '..'), { recursive: true });
+    writeFileSync(output, JSON.stringify(report, null, 2));
+    if (report.status !== 'PASS') process.exitCode = 2;
+    return print({ ...report, output });
   }
   if (command === 'asset-index') {
     const sub = first;
@@ -281,7 +318,7 @@ async function main() {
         task_id: taskId, status: current.status, workspace: current.workspace,
         controller_prompt: resolve(resources, 'controller.md'), task_resources: bootstrap,
       });
-      return print(writeControllerBootstrap(taskId, stateRoot, resources, staged || !!values.ui, current.workspace!, staged));
+      return print(writeControllerBootstrap(taskId, stateRoot, resources, staged || !!values.ui, current.workspace!, staged, values.ugui ? 3 : undefined));
     }
     const task = getTask(db, taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -470,6 +507,15 @@ async function main() {
       let result = evaluateReadiness(input, {
         taskId, ui: mode === 'ui' || !!values.ui || !!(input as { figma?: { url?: string } } | undefined)?.figma?.url,
       });
+      const workflowVersion = existsSync(manifest) ? Number((json(manifest) as { workflow_version?: number }).workflow_version ?? 0) : 0;
+      if (result.readiness === 'READY' && workflowVersion >= 3) {
+        const ugui = validateUguiWorkflowArtifacts({ taskId,
+          designSurvey: existsSync(resolve(intake, 'design-survey.json')) ? json(resolve(intake, 'design-survey.json')) : undefined,
+          exportRequest: existsSync(resolve(intake, 'export-request.json')) ? json(resolve(intake, 'export-request.json')) : undefined,
+          uguiSpec: existsSync(resolve(intake, 'ugui-spec.json')) ? json(resolve(intake, 'ugui-spec.json')) : undefined,
+        });
+        if (!ugui.valid) result = { readiness: 'BLOCKED', blocking_questions: ugui.errors.map(error => `UGUI_BLOCKED: ${error}`) };
+      }
       if (result.readiness === 'READY' && input && typeof input === 'object' && 'design_reference' in (input as object)) {
         const contract = input as { design_reference?: { required?: boolean } };
         const manifestPath = resolve(intake, 'figma-resource-manifest.json');

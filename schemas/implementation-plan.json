@@ -250,6 +250,10 @@
         ],
         "additionalProperties": false
       }
+    },
+    "ugui_path": {
+      "type": "string",
+      "pattern": "\\S"
     }
   },
   "required": [

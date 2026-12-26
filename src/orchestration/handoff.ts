@@ -14,6 +14,8 @@ import { reportProtocolEnabled, requireFinalizedReport } from './report-protocol
 import { calculateVerdict, readRunReport, resourceFile, type ReportRun } from './verdict.js';
 import { validateVisualQaCaseArtifact, visualQaRequired } from '../visual-qa.js';
 import { scanRuntimeUsage, validateUsageGraph, createBindingReport } from '../assets/usage-scanner.js';
+import { loadUguiPlan, validateUguiPlan } from '../resources/ugui-plan.js';
+import { validateRuntimeUguiEvidence } from '../assets/runtime-ugui-evidence.js';
 
 type Stage = 'PLAN' | 'IMPLEMENT' | 'QA' | 'COLLECT';
 type Gate = 'PLAN' | 'IMPLEMENT';
@@ -498,6 +500,16 @@ function validatePlan(db: DatabaseSync, c: Context, run: ReportRun, entry: Repor
     if (qa.reasons.length) throw new Error(`Planner must provide valid visual QA cases: ${qa.reasons.join(' ')}`);
   }
   if (plan.target_paths.some(path => !inScope(path, c.contract.repository.target_paths))) throw new Error('Plan target is outside approved scope.');
+  const mapping = validateBindingMap(c, plan, file.path);
+  if (plan.ugui_path) {
+    const uguiPath = plan.ugui_path;
+    const ugui = loadUguiPlan(c.resources, uguiPath);
+    const checked = validateUguiPlan(ugui, { contract: c.contract, plan, bindingMap: mapping?.map });
+    if (checked.issues.length) throw new Error(`UGUI plan invalid: ${checked.issues.map(issue => `${issue.code}${issue.path ? ` (${issue.path})` : ''}: ${issue.reason}`).join('; ')}`);
+    if (!entry.evidence.some(item => resourceFile(c.resources, item.path).path === resourceFile(c.resources, uguiPath).path)) {
+      throw new Error('Planner report must register the UGUI specification as log evidence.');
+    }
+  }
   if (new Set(plan.checks.map(check => check.id)).size !== plan.checks.length) throw new Error('Duplicate check ID in plan.');
   if (!plan.checks.some(check => check.stage === 'self_check')) throw new Error('Plan requires at least one self-check.');
   const criteria = c.contract.acceptance_criteria;
@@ -514,7 +526,6 @@ function validatePlan(db: DatabaseSync, c: Context, run: ReportRun, entry: Repor
       throw new Error(`Required criterion ${criterion.id} needs a check and a reason if it is left to independent QA.`);
     }
   }
-  const mapping = validateBindingMap(c, plan, file.path);
   if (mapping) {
     assertBindingCheckout(db, c);
     if (!entry.evidence.some(item => item.type === 'log' && item.path === mapping.approval.binding_map_path)) {
@@ -570,6 +581,27 @@ function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: Rep
     }
   }
   const map = accepted.binding_map_sha256 ? bindingApproval(c, accepted)?.map : undefined;
+  if (requirePass && plan.ugui_path) {
+    const auditEvidence = entry.report.evidence.find(item => item.path.endsWith('/ugui-audit.json') || item.path.endsWith('ugui-audit.json'));
+    if (!auditEvidence) throw new Error('Implementer report must register ugui-audit.json evidence.');
+    const auditPath = resourceFile(c.resources, auditEvidence.path).physical;
+    if (!existsSync(auditPath)) throw new Error('Registered UGUI audit evidence is missing.');
+    const audit = fileJson(c.resources, auditEvidence.path) as { task_id?: string; status?: string };
+    if (audit.task_id && audit.task_id !== c.taskId) throw new Error('UGUI audit task does not match the current task.');
+    if (audit.status !== 'PASS') throw new Error(`UGUI audit must PASS before QA. Actual status: ${String(audit.status)}.`);
+    const ugui = loadUguiPlan(c.resources, plan.ugui_path);
+    const runtimeNodes = ugui.nodes.filter(node => node.authoring.kind === 'runtime');
+    if (runtimeNodes.length) {
+      const runtimeEvidence = entry.report.evidence.find(item => item.path.endsWith('runtime-ugui.json'));
+      if (!runtimeEvidence) throw new Error('Runtime-authored UGUI nodes require runtime-ugui.json evidence.');
+      const checked = validateRuntimeUguiEvidence({
+        resourcesRoot: c.resources, artifactPath: runtimeEvidence.path, taskId: c.taskId, round: c.round,
+        planSha256: accepted.plan_sha256, checkoutFingerprint: fingerprint(db, c),
+        expectedNodes: runtimeNodes.map(node => ({ id: node.id, game_object_path: node.game_object_path, parent_id: node.parent_id, sibling_index: node.sibling_index, components: node.components })),
+      });
+      if (!checked.valid) throw new Error(`Runtime UGUI evidence invalid: ${checked.errors.join('; ')}`);
+    }
+  }
   if (map) {
     const mappedPaths = new Set(map.bindings.map(item => item.target.path));
     if (entry.report.changed_files.some(path => mappedPaths.has(path) && !inScope(path, plan.target_paths))) {

@@ -68,7 +68,7 @@ export function refreshControllerOrchestration(taskId: string, root: string, res
   return { task_id: taskId, controller_prompt: prompt, workflow: staged ? 'staged' : 'legacy', updated: updated !== existing };
 }
 
-export function writeControllerBootstrap(taskId: string, root: string, resources: string, ui: boolean, workspace: Workspace, staged = false) {
+export function writeControllerBootstrap(taskId: string, root: string, resources: string, ui: boolean, workspace: Workspace, staged = false, workflowVersion?: number) {
   const workflow = resolve(resources, 'workflow');
   const protocol = reportProtocolEnabled(resources);
   mkdirSync(workflow, { recursive: true });
@@ -85,6 +85,9 @@ export function writeControllerBootstrap(taskId: string, root: string, resources
   const prompt = resolve(resources, 'controller.md');
   const manifest = resolve(resources, 'task-resources.json');
   const cli = controllerCommand(root);
+  const workflowGate = workflowVersion !== undefined && workflowVersion >= 3
+    ? `\n5. Create design-survey.json, export-request.json and ugui-spec.json under ${resolve(resources, 'intake')}. Run \`${cli} ugui-validate ${taskId}\`. Do not dispatch until both ugui-validate and validate-task return READY.`
+    : '';
 
   copyFileSync(resolve(packageRoot, staged ? 'workflows/ui-figma-staged.yaml' : 'workflows/ui-figma.yaml'), workflowPath);
   copyFileSync(resolve(packageRoot, 'schemas/agent-report.json'), schema);
@@ -93,7 +96,7 @@ export function writeControllerBootstrap(taskId: string, root: string, resources
     copyFileSync(resolve(packageRoot, 'schemas/binding-map.json'), bindingSchema);
   }
   writeFileSync(manifest, JSON.stringify({
-    task_id: taskId, status: 'awaiting_kepler_start', mode: ui ? 'ui' : 'general', ...(staged ? { workflow_version: 2 } : {}),
+    task_id: taskId, status: 'awaiting_kepler_start', mode: ui ? 'ui' : 'general', ...(staged ? { workflow_version: workflowVersion ?? 2 } : {}),
     workspace, ...(protocol ? { report_protocol_version: 1 } : {}),
     attach: [ticket, workflowPath, schema, ...leaseSchemas, ...(staged || protocol ? [planSchema, bindingSchema] : []), clarification, requirement, figmaManifest, contract], controller_prompt: prompt,
   }, null, 2));
@@ -116,7 +119,7 @@ Use the current Kepler Task checkout: ${workspace.path} on ${workspace.branch}.
 This Controller session is long-lived across all rounds. Do not start or fork another Controller session when a round changes or the process restarts; resume this session and use the recovery step below. Never create, switch, delete or relocate branches or worktrees. Run CLI commands from the actual session working directory. Do not cd to another checkout to satisfy a guard.
 
 1. Inspect the active Task and available Kepler workspace tools, including task_get, task_file_attach, session_list, session_start, session_send and inbox_read. Controller orchestrates sessions and leases. Do not modify project files, open Unity, run tests or perform work assigned to an execution role.
-${intakeSteps}
+${intakeSteps}${workflowGate}
 ${orchestrationSteps(taskId, root, resources, staged, protocol, 5)}
 `);
   return { task_id: taskId, status: 'awaiting_kepler_start', workspace, controller_prompt: prompt, task_resources: manifest };
