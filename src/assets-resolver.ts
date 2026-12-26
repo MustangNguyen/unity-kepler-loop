@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, extname, relative, resolve, dirname } from 'node:path';
+import { basename, extname, isAbsolute, relative, resolve, dirname } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -40,6 +40,20 @@ function candidateKey(r:{kind:AssetKind;format:string;width?:number;height?:numb
 function guidFor(path:string){return sha(Buffer.from(path)).slice(0,32);}
 function scanFiles(root:string):string[]{const out:string[]=[];if(!existsSync(root))return out;for(const ent of readdirSync(root,{withFileTypes:true})){const p=resolve(root,ent.name);if(ent.isDirectory())out.push(...scanFiles(p));else out.push(p);}return out;}
 export function projectIdFor(root:string,remote?:string){let origin=remote??'';if(!origin){try{origin=execFileSync('git',['config','--get','remote.origin.url'],{cwd:root,encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();}catch{}}return sha(Buffer.from(`${resolve(root)}|${origin}`)).slice(0,16);}
+/** Accept a checkout path, or the ID of a project that asset-index build has registered. */
+export function resolveProject(value: string | undefined, stateRoot: string) {
+  const isPath = value === undefined || isAbsolute(value) || /[\\/]/.test(value) || !!statSync(value, { throwIfNoEntry: false })?.isDirectory();
+  if (isPath) {
+    const root = resolve(value ?? '.');
+    return { root, id: projectIdFor(root) };
+  }
+  const registry = resolve(stateRoot, 'state/projects', value, 'project.json');
+  const root = existsSync(registry) ? JSON.parse(readFileSync(registry, 'utf8')).repository_root : undefined;
+  if (typeof root !== 'string') {
+    throw new Error(`Unknown project ID: ${value}. Pass the project path, or run asset-index build --project PATH to register it.`);
+  }
+  return { root, id: value };
+}
 export function indexPath(stateRoot:string,repoId:string){return resolve(stateRoot,'state','projects',repoId,'asset-index.json');}
 export function buildAssetIndex(projectRoot:string, projectId:string, stateRoot=projectRoot, persist=true):AssetIndex {const outPath=indexPath(stateRoot,projectId);const old:AssetIndex|undefined=existsSync(outPath)?JSON.parse(readFileSync(outPath,'utf8')):undefined;const oldByPath=new Map((old?.assets??[]).map(x=>[x.asset_path,x]));const assets:AssetRecord[]=[];const root=resolve(projectRoot,'Assets');for(const file of scanFiles(root)){const rel=relative(projectRoot,file).replaceAll('\\','/');if(isScreenshot(rel))continue;const st=statSync(file), ext=extFormat(file), oldRec=oldByPath.get(rel);if(oldRec&&oldRec.byte_size===st.size&&oldRec.mtime_ns===Math.round(st.mtimeMs*1000000)) {assets.push(oldRec);continue;}const bytes=readFileSync(file), p=decodeAsset(bytes,file), n=normalized(bytes,file);const kind:AssetKind=p?'image':ext==='svg'?'svg':fontExt.has(ext)?'font':imageExt.has(ext)?'image':'binary';const rec:AssetRecord={asset_path:rel,guid:oldRec?.guid??guidFor(rel),kind,format:ext,byte_sha256:sha(bytes),normalized_sha256:n.hash,normalized_size:n.size,byte_size:bytes.length,source:oldRec?.source??'adopted',status:'verified',indexed_at:now(),mtime_ns:Math.round(st.mtimeMs*1000000),...(p?{width:p.width,height:p.height,channels:4,has_alpha:true,pixel_count:p.width*p.height}: {})};rec.candidate_key=candidateKey(rec);assets.push(rec);}const idx:AssetIndex={schema_version:1,project_id:projectId,generated_at:now(),assets};idx.secondary_index={};for(const a of assets){const k=a.candidate_key??candidateKey(a);(idx.secondary_index[k]??=[]).push(a.asset_path);}if(!persist)return idx;mkdirSync(dirname(outPath),{recursive:true});writeFileSync(resolve(dirname(outPath),'project.json.tmp'),JSON.stringify({project_id:projectId,repository_root:resolve(projectRoot),generated_at:idx.generated_at},null,2));renameSync(resolve(dirname(outPath),'project.json.tmp'),resolve(dirname(outPath),'project.json'));writeFileSync(outPath+'.tmp',JSON.stringify(idx,null,2));renameSync(outPath+'.tmp',outPath);return idx; }
 export function loadAssetIndex(path:string):AssetIndex{return JSON.parse(readFileSync(path,'utf8'));}
@@ -105,9 +119,9 @@ export function importAssetThroughGate(sourcePath:string, projectRoot:string, in
  const finalResult=resolveAsset({bytes,fileName:source,figma_node_id:options.figma_node_id},next,projectRoot); if(options.fileKey&&options.revision&&options.registryRoot&&finalResult.status==='MATCH') recordNodeMapping(options.registryRoot,options.fileKey,options.revision,finalResult);
  return {result:finalResult,imported_path:relative(projectRoot,destination).replaceAll('\\','/'),index:next};
 }
-export function importAssetThroughStrictGate(input:{sourcePath:string;projectRoot:string;index:AssetIndex;fileKey:string;revision:string;figmaNodeId:string;registryRoot:string}) {
+export function importAssetThroughStrictGate(input:{sourcePath:string;projectRoot:string;index:AssetIndex;fileKey:string;revision:string;figmaNodeId:string;registryRoot:string;stateRoot?:string}) {
  if (!input.fileKey || !input.revision || !input.figmaNodeId || !input.registryRoot) return {result:{status:'ERROR' as const,figma_node_id:input.figmaNodeId,candidates:[],threshold:RESOLVER_THRESHOLD,elapsed_ms:0,error:'BLOCKED: provenance file_key, revision, figma_node_id and registryRoot are required.'},index:input.index};
- const out=importAssetThroughGate(input.sourcePath,input.projectRoot,input.index,{figma_node_id:input.figmaNodeId,fileKey:input.fileKey,revision:input.revision,registryRoot:input.registryRoot});
+ const out=importAssetThroughGate(input.sourcePath,input.projectRoot,input.index,{figma_node_id:input.figmaNodeId,fileKey:input.fileKey,revision:input.revision,registryRoot:input.registryRoot,stateRoot:input.stateRoot});
  if (out.result.status==='MATCH' && !existsSync(resolve(input.registryRoot,'figma',input.fileKey,'node-map.json'))) return {...out,result:{...out.result,status:'ERROR' as const,error:'BLOCKED: provenance node mapping was not recorded.'}};
  return out;
 }

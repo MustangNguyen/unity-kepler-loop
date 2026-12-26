@@ -5,10 +5,10 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { posix, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { appendEvent } from '../state/events.js';
+import { appendEvent, latestEvent, policyVersion } from '../state/events.js';
 import { getTask } from '../state/state-machine.js';
 import { implementationPlanSchema, assetUsageManifestSchema, type TaskContract, type ImplementationPlan, type BindingMap } from '../validation/schemas.js';
-import { digestFile, workspaceFingerprint } from '../workspace/evidence.js';
+import { candidateDigest, digestFile, workspaceFingerprint } from '../workspace/evidence.js';
 import { contractDigest } from './finalize.js';
 import { reportProtocolEnabled, requireFinalizedReport } from './report-protocol.js';
 import { calculateVerdict, readRunReport, resourceFile, type ReportRun } from './verdict.js';
@@ -16,6 +16,7 @@ import { validateVisualQaCaseArtifact, visualQaRequired } from '../visual-qa.js'
 import { scanRuntimeUsage, validateUsageGraph, createBindingReport } from '../assets/usage-scanner.js';
 import { loadUguiPlan, validateUguiPlan } from '../resources/ugui-plan.js';
 import { validateRuntimeUguiEvidence } from '../assets/runtime-ugui-evidence.js';
+import { auditUguiPlan, unverifiableFields, type RuntimeUguiCheck } from '../assets/ugui-plan-audit.js';
 
 type Stage = 'PLAN' | 'IMPLEMENT' | 'QA' | 'COLLECT';
 type Gate = 'PLAN' | 'IMPLEMENT';
@@ -66,6 +67,18 @@ function currentFile(root: string, path: string, digest: string) {
 
 function fingerprint(db: DatabaseSync, c: Context) {
   return workspaceFingerprint(getTask(db, c.taskId)!.workspace!, effectiveTargetPaths(c.resources, c.contract));
+}
+
+export function currentCandidate(db: DatabaseSync, c: Context) {
+  return candidateDigest(getTask(db, c.taskId)!.workspace!, effectiveTargetPaths(c.resources, c.contract));
+}
+
+/** Whether the approved mapping for this round is verified by Play Mode capture. */
+export function hasRuntimeBindings(db: DatabaseSync, c: Context) {
+  const { plan } = roundView(db, c);
+  if (!plan?.binding_map_sha256) return false;
+  try { return !!bindingApproval(c, plan)?.map.bindings.some(item => item.verification.kind === 'runtime'); }
+  catch { return false; }
 }
 
 function sameReport(db: DatabaseSync, c: Context, accepted: Receipt) {
@@ -198,7 +211,8 @@ export function requeueBindingWriter(db: DatabaseSync, c: Context, session: stri
   }
 }
 
-function stageView(db: DatabaseSync, c: Context) {
+/** With readOnly, launching an Implementer still depends on source checks that only a writing call performs. */
+function stageView(db: DatabaseSync, c: Context, readOnly = false) {
   const view = roundView(db, c);
   const { planner, writer, qa, plan, implementation } = view;
   if (view.slots.some(run => run.role === 'integrator')) {
@@ -219,7 +233,7 @@ function stageView(db: DatabaseSync, c: Context) {
     if (writer?.session_id && !wasDispatched(db, c, writer, plan)) {
       return { ...pending, permitted: [], reason: 'Stop the superseded Implementer session in Kepler, release its lease, then run requeue-binding-writer with its session ID.' };
     }
-    if (!writer || writer.session_id) return pending;
+    if (!writer || writer.session_id || readOnly) return pending;
     let reason: string | undefined;
     try {
       reason = prepareSources({ ...c, plan: implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)) });
@@ -236,12 +250,12 @@ function stageView(db: DatabaseSync, c: Context) {
   return { ...view, ...qaView(db, c, qa, basis) };
 }
 
-function slotHeld(db: DatabaseSync, c: SlotContext, run: Run) {
+function slotHeld(db: DatabaseSync, c: SlotContext, run: ReportRun) {
   return !!db.prepare('SELECT 1 FROM workspace_locks WHERE task_id=? AND round=? AND agent_id=?')
     .get(c.taskId, c.round, run.agent_id);
 }
 
-export function recordHandoffRelease(db: DatabaseSync, c: SlotContext, run: ReportRun, reportSha: string | null) {
+export function recordHandoffRelease(db: DatabaseSync, c: SlotContext, run: ReportRun, reportSha: string | null, candidate: string | null) {
   let digest: string | undefined;
   if (reportSha) {
     try {
@@ -251,10 +265,16 @@ export function recordHandoffRelease(db: DatabaseSync, c: SlotContext, run: Repo
     catch { /* A legacy agent can release and reacquire to correct an invalid report. */ }
   }
   appendEvent(db, c.taskId, 'HANDOFF_RELEASE', { round: c.round, agent_id: run.agent_id,
-    session_id: run.session_id, digest: digest ?? null, report_sha256: reportSha });
+    session_id: run.session_id, digest: digest ?? null, report_sha256: reportSha, candidate_digest: candidate });
 }
 
-function releasedReport(db: DatabaseSync, c: SlotContext, run: Run, basis?: string,
+export function handoffRelease(db: DatabaseSync, taskId: string, round: number, agentId: string) {
+  const row = db.prepare(`SELECT id,payload FROM events WHERE task_id=? AND event_type='HANDOFF_RELEASE'
+    AND json_extract(payload,'$.round')=? AND json_extract(payload,'$.agent_id')=? ORDER BY id DESC LIMIT 1`).get(taskId, round, agentId);
+  return row && { id: Number(row.id), ...JSON.parse(String(row.payload)) };
+}
+
+export function releasedReport(db: DatabaseSync, c: SlotContext, run: ReportRun, basis?: string,
   entry = readRunReport(run, c.taskId, c.round, c.resources)) {
   if (slotHeld(db, c, run)) throw new Error(`Waiting for ${run.agent_id} to release its lease.`);
   const path = resolve(c.resources, 'evidence', `round-${String(c.round).padStart(3, '0')}`, `${run.agent_id}.workspace.json`);
@@ -266,11 +286,8 @@ function releasedReport(db: DatabaseSync, c: SlotContext, run: Run, basis?: stri
       proof.report_sha256 !== sha) {
     throw new Error(`Release evidence for ${run.agent_id} does not match the checkout or report digest. Resume the same session and release a fresh lease with its report.`);
   }
-  const row = db.prepare(`SELECT payload FROM events WHERE task_id=? AND event_type='HANDOFF_RELEASE'
-    AND json_extract(payload,'$.round')=? AND json_extract(payload,'$.agent_id')=? ORDER BY id DESC LIMIT 1`)
-    .get(c.taskId, c.round, run.agent_id);
-  if (row || proof.release_receipt) {
-    const release = row && JSON.parse(String(row.payload));
+  const release = handoffRelease(db, c.taskId, c.round, run.agent_id);
+  if (release || proof.release_receipt) {
     if (release?.session_id !== run.session_id || release?.digest !== entry.digest || release?.report_sha256 !== sha) {
       throw new Error(`Report or evidence changed since ${run.agent_id} released its lease.`);
     }
@@ -316,10 +333,10 @@ function qaView(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }, 
   return { stage: qa.length ? 'QA' as const : 'COLLECT' as const, permitted, pending };
 }
 
-function slotView(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }) {
+function slotView(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }, readOnly = false) {
   const slots = runs(db, c);
   if (c.contract) {
-    if (isStagedWorkflow(db, c.taskId, c.round)) return stageView(db, { ...c, contract: c.contract });
+    if (isStagedWorkflow(db, c.taskId, c.round)) return stageView(db, { ...c, contract: c.contract }, readOnly);
     const reason = unsupportedBindingWorkflow({ ...c, contract: c.contract });
     if (reason) return { stage: 'PLAN' as const, permitted: [], reason };
   }
@@ -332,8 +349,8 @@ function slotView(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }
   return qaView(db, c, slots.filter(run => run.role === 'tester' || run.role === 'reviewer'));
 }
 
-export function handoffLaunch(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }): Result & { launchable: string[] } {
-  const view = slotView(db, c);
+export function handoffLaunch(db: DatabaseSync, c: SlotContext & { contract?: TaskContract }, readOnly = false): Result & { launchable: string[] } {
+  const view = slotView(db, c, readOnly);
   if ('reason' in view && typeof view.reason === 'string') return { stage: view.stage, launchable: [], status: 'BLOCKED', reason: view.reason };
   const launchable = view.permitted.filter(run => !run.session_id && ['PREPARED', 'QUEUED'].includes(run.status)).map(run => run.agent_id);
   let pending = 'pending' in view ? view.pending : undefined;
@@ -427,6 +444,7 @@ export function handoffInstruction(db: DatabaseSync, c: Context, run: { role: st
     `Set contract_sha256 to ${contractDigest(c.contract)}. Include the UI entry point, scope, steps, what to preserve, design references, asset notes and checks.`,
     'Cover each required acceptance criterion; explain any criterion left entirely to independent QA.',
     `Run binding-checklist ${c.taskId} to list the required usage IDs. With required usages, write ${planPath(run.report_path).replace(/\.plan\.json$/, '.bindings.json')} using ${resolve(c.resources, 'workflow/binding-map.schema.json')} and set binding_map_path in the plan. Register both files as log evidence.`,
+    'If the task needs a UGUI specification, set ugui_path. Declare objects inside a nested prefab with that prefab as their scene_or_prefab. Write border and padding as [left, bottom, right, top].',
     'List the plan in this run report as log evidence. Submit PASS only with a complete plan, then release your lock.',
   ].join(' ');
   const plan = receipt(db, c, 'PLAN', true);
@@ -438,6 +456,8 @@ export function handoffInstruction(db: DatabaseSync, c: Context, run: { role: st
     links,
     plan?.binding_map_path ? `Use binding map ${plan.binding_map_path} (SHA-256 ${plan.binding_map_sha256}). Set binding_map_sha256 on the report. For runtime bindings coordinate the approved runtime-binding-capture command with the Controller before source-audit.` : '',
     `Read ${resolve(c.resources, 'intake/figma-resource-manifest.json')}. For required assets run source-audit ${c.taskId} --round ${c.round} after binding, then register the returned evidence paths as report evidence. Use --task and --asset-id with the task controller root and checkout for all source asset commands. Import NOT_FOUND only to the prepared destination reported by asset-resolve.`,
+    plan && implementationPlanSchema.parse(fileJson(c.resources, plan.plan_path)).ugui_path
+      ? `After the last edit run ugui-audit ${c.taskId} --round ${c.round}, adding --runtime-evidence PATH for runtime-authored nodes, and register the output it reports.` : '',
     'Open the design references linked from the accepted plan before editing. Implement only the approved scope. Obtain a Unity lock before using the Unity Editor or Unity MCP.',
     `Run these required self_checks on the actual application flow: ${checks.map(check => check.id).join(', ')}. Fix in-scope failures in this session and rerun the affected checks.`,
     'Use the approved references and viewport for visual checks. Save your self-check captures and logs separately from official Visual QA output.',
@@ -505,6 +525,9 @@ function validatePlan(db: DatabaseSync, c: Context, run: ReportRun, entry: Repor
     const uguiPath = plan.ugui_path;
     const ugui = loadUguiPlan(c.resources, uguiPath);
     const checked = validateUguiPlan(ugui, { contract: c.contract, plan, bindingMap: mapping?.map });
+    if (policyVersion(db, c.taskId) >= 2) {
+      checked.issues.push(...unverifiableFields(ugui).map(reason => ({ code: 'UNVERIFIABLE_FIELD', reason })));
+    }
     if (checked.issues.length) throw new Error(`UGUI plan invalid: ${checked.issues.map(issue => `${issue.code}${issue.path ? ` (${issue.path})` : ''}: ${issue.reason}`).join('; ')}`);
     if (!entry.evidence.some(item => resourceFile(c.resources, item.path).path === resourceFile(c.resources, uguiPath).path)) {
       throw new Error('Planner report must register the UGUI specification as log evidence.');
@@ -586,12 +609,24 @@ function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: Rep
     if (!auditEvidence) throw new Error('Implementer report must register ugui-audit.json evidence.');
     const auditPath = resourceFile(c.resources, auditEvidence.path).physical;
     if (!existsSync(auditPath)) throw new Error('Registered UGUI audit evidence is missing.');
-    const audit = fileJson(c.resources, auditEvidence.path) as { task_id?: string; status?: string };
-    if (audit.task_id && audit.task_id !== c.taskId) throw new Error('UGUI audit task does not match the current task.');
+    const audit = fileJson(c.resources, auditEvidence.path) as { task_id?: string; status?: string; round?: number; plan_sha256?: string; candidate_digest?: string };
+    const strict = policyVersion(db, c.taskId) >= 2;
+    if ((strict || audit.task_id) && audit.task_id !== c.taskId) throw new Error('UGUI audit task does not match the current task.');
     if (audit.status !== 'PASS') throw new Error(`UGUI audit must PASS before QA. Actual status: ${String(audit.status)}.`);
+    if (strict) {
+      const expected = { round: c.round, plan_sha256: accepted.plan_sha256, candidate_digest: currentCandidate(db, c) };
+      const stale = (Object.keys(expected) as (keyof typeof expected)[]).filter(key => audit[key] !== expected[key]);
+      if (stale.length) throw new Error(`UGUI audit is stale (${stale.join(', ')}). Run ugui-audit ${c.taskId} again for this round and register its output.`);
+      // The file only shows that the audit ran. This run decides.
+      const fresh = auditApprovedUgui(db, c, entry.report.evidence.find(item => item.path.endsWith('runtime-ugui.json'))?.path);
+      if (fresh?.status !== 'PASS') {
+        const problems = [...fresh?.diagnostics ?? [], ...fresh?.checks.filter(item => item.status !== 'PASS').map(item => `${item.node_id} ${item.field} ${item.status}`) ?? []];
+        throw new Error(`UGUI audit must PASS before QA. Current result: ${fresh?.status}. ${problems.slice(0, 10).join('; ')}`);
+      }
+    }
     const ugui = loadUguiPlan(c.resources, plan.ugui_path);
     const runtimeNodes = ugui.nodes.filter(node => node.authoring.kind === 'runtime');
-    if (runtimeNodes.length) {
+    if (!strict && runtimeNodes.length) {
       const runtimeEvidence = entry.report.evidence.find(item => item.path.endsWith('runtime-ugui.json'));
       if (!runtimeEvidence) throw new Error('Runtime-authored UGUI nodes require runtime-ugui.json evidence.');
       const checked = validateRuntimeUguiEvidence({
@@ -632,6 +667,30 @@ function validateChecks(db: DatabaseSync, c: Context, run: ReportRun, entry: Rep
       }
     }
   }
+}
+
+/** Audit the UGUI plan accepted for this round. Undefined when there is no accepted UGUI plan. */
+export function auditApprovedUgui(db: DatabaseSync, c: Context, runtimeEvidence?: string) {
+  const { plan: accepted } = roundView(db, c);
+  if (!validPlan(db, c, accepted)) return;
+  const { ugui_path } = implementationPlanSchema.parse(fileJson(c.resources, accepted.plan_path));
+  if (!ugui_path) return;
+  const ugui = loadUguiPlan(c.resources, ugui_path);
+  let runtime: RuntimeUguiCheck | undefined;
+  if (runtimeEvidence) {
+    const nodes = new Map(ugui.nodes.map(node => [node.id, node]));
+    const declared = ugui.nodes.filter(node => node.authoring.kind === 'runtime');
+    const checked = validateRuntimeUguiEvidence({
+      resourcesRoot: c.resources, artifactPath: runtimeEvidence, taskId: c.taskId, round: c.round,
+      planSha256: accepted.plan_sha256, checkoutFingerprint: fingerprint(db, c),
+      expectedNodes: declared.filter(node => node.operation !== 'remove').map(node => ({ id: node.id, game_object_path: node.game_object_path,
+        parent_id: node.parent_id, parent_path: nodes.get(node.parent_id ?? '')?.game_object_path ?? null, sibling_index: node.sibling_index, components: node.components })),
+    });
+    const errors = [...checked.errors, ...declared.filter(node => node.operation === 'remove' &&
+      checked.evidence?.states.some(state => state.instances.some(item => item.path === node.game_object_path))).map(node => `Runtime node ${node.id} still exists.`)];
+    runtime = { valid: !errors.length, errors, evidence_path: runtimeEvidence };
+  }
+  return { ...auditUguiPlan(c.contract.repository.path, ugui, runtime), round: c.round, plan_sha256: accepted.plan_sha256, candidate_digest: currentCandidate(db, c) };
 }
 
 export function refreshPreparedSources(db: DatabaseSync, c: Context, agentId: string) {
@@ -816,7 +875,9 @@ export function checkHandoff(db: DatabaseSync, c: Context): Result {
 }
 
 function saveResult(db: DatabaseSync, c: Context, result: Result) {
-  if (JSON.stringify(result) !== JSON.stringify(handoffStatus(db, c.taskId, c.round))) {
+  // Repeat an unchanged result after a new release, so readers can tell it covers that submission.
+  const newer = (latestEvent(db, c.taskId, 'HANDOFF_RELEASE', c.round)?.id ?? 0) > (latestEvent(db, c.taskId, 'HANDOFF_STATUS', c.round)?.id ?? 0);
+  if (newer || JSON.stringify(result) !== JSON.stringify(handoffStatus(db, c.taskId, c.round))) {
     appendEvent(db, c.taskId, 'HANDOFF_STATUS', { round: c.round, ...result });
   }
 }
@@ -870,8 +931,8 @@ export function assertIntegrationBindings(db: DatabaseSync, c: Context, verify =
   return { runtime: context.bindingApproval?.map.bindings.some(item => item.verification.kind === 'runtime') };
 }
 
-export function assertHandoffCollect(db: DatabaseSync, c: Context) {
-  const view = stageView(db, c);
+export function assertHandoffCollect(db: DatabaseSync, c: Context, readOnly = false) {
+  const view = stageView(db, c, readOnly);
   if (view.stage !== 'QA' && view.stage !== 'COLLECT') throw new Error(`HANDOFF_NOT_READY: ${view.stage} proof is missing or checkout/report changed.`);
   if (!view.qa.length) return;
   const basis = qaBasis(db, c);

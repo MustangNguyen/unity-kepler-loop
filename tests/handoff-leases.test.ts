@@ -1,0 +1,50 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { implementer, planner, setup, taskId } from './helpers/handoff.js';
+
+test('required Visual QA blocks when no cases are configured', t => {
+  const f = setup(t);
+  const path = 'intake/task-contract.json';
+  const contract = JSON.parse(readFileSync(join(f.resources, path), 'utf8'));
+  f.file(path, { ...contract, visual_qa: { cases: [] } });
+  f.file('intake/visual-qa-cases.json', []);
+  const status = f.exec('visual-qa', 'status', '--task', taskId, '--round', '1');
+  assert.equal(status.status, 'BLOCKED');
+  assert.match(status.blocking_reason, /No required visual QA cases/);
+  f.file(path, { ...contract, design_reference: undefined, visual_qa: { cases: [] } });
+  f.file('intake/requirement-contract.json', { design_reference: { required: true } });
+  const legacy = f.exec('visual-qa', 'status', '--task', taskId, '--round', '1');
+  assert.equal(legacy.required, true);
+  assert.equal(legacy.status, 'BLOCKED');
+});
+
+test('controller leases require a recorded session and reject replay after release', t => {
+  const f = setup(t);
+  const batch = f.exec('dispatch', taskId);
+  const action = f.actions(batch.manifest)[planner];
+  assert.match(action.prompt, /LEASE_READY/);
+  assert.doesNotMatch(action.prompt, /storage-check|agent-lock|agent-unlock/);
+  const request = randomUUID();
+  const grantArgs = ['controller-lock', taskId, '--agent', planner, '--checkout', f.checkout, '--branch', 'main', '--request', request];
+  assert.match(f.reject(...grantArgs, '--session', 'planner-session'), /LEASE_SESSION_MISMATCH/);
+  f.receipt({ [planner]: 'planner-session' });
+  assert.match(f.reject('agent-lock', taskId, '--agent', planner), /CONTROLLER_LOCK_REQUIRED/);
+  assert.match(f.reject(...grantArgs, '--session', 'wrong-session'), /LEASE_SESSION_MISMATCH/);
+  assert.match(f.reject(...grantArgs, '--session', 'planner-session', '--branch', 'wrong-branch'), /LEASE_WORKSPACE_MISMATCH/);
+  const grant = f.exec(...grantArgs, '--session', 'planner-session');
+  assert.equal(grant.event, 'LEASE_GRANTED');
+  assert.equal(grant.request_id, request);
+  assert.equal(f.exec(...grantArgs, '--session', 'planner-session').token, grant.token);
+  const releaseArgs = ['controller-unlock', taskId, '--agent', planner, '--token', grant.token];
+  assert.match(f.reject(...releaseArgs, '--session', 'wrong-session'), /LEASE_SESSION_MISMATCH/);
+  assert.match(f.reject(...releaseArgs, '--session', 'planner-session'), /LEASE_REPORT_MISSING/);
+  assert.match(f.reject('agent-unlock', taskId, '--token', grant.token), /CONTROLLER_LOCK_REQUIRED/);
+  f.submitPlan();
+  assert.equal(f.exec(...releaseArgs, '--session', 'planner-session').released, true);
+  assert.equal(f.exec(...releaseArgs, '--session', 'planner-session').released, false);
+  assert.match(f.reject(...grantArgs, '--session', 'planner-session'), /LEASE_REQUEST_ALREADY_USED/);
+  assert.deepEqual(f.handoff().launchable, [implementer]);
+});

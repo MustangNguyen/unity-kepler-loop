@@ -7,9 +7,11 @@ import { implementationPlanSchema, type BindingMap, type ImplementationPlan, typ
 const text = z.string().regex(/\S/, 'Must contain non-whitespace text');
 const id = text.regex(/^[A-Za-z0-9_-]+$/, 'Expected a stable identifier');
 const vec2 = z.tuple([z.number(), z.number()]);
+/** Unity order: left, bottom, right, top. */
 const rect = z.tuple([z.number(), z.number(), z.number(), z.number()]);
 const axis = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('fixed'), position: z.number(), size: z.number() }),
+  // Distances from the anchors: RectTransform.offsetMin and offsetMax on this axis.
   z.strictObject({ kind: z.literal('stretch'), min: z.number(), max: z.number() }),
   z.strictObject({ kind: z.literal('driven'), owner_node_id: id, component: text }),
 ]);
@@ -18,7 +20,7 @@ export const uguiImageSchema = z.strictObject({
   component: text, component_index: z.int().nonnegative().optional(), field: text,
   type: z.enum(['Simple', 'Sliced', 'Tiled', 'Filled']),
   binding_ids: z.array(id).default([]), preserve_aspect: z.boolean().optional(), raycast_target: z.boolean().optional(),
-  border: rect.optional(), pixels_per_unit_multiplier: z.number().positive().optional(),
+  border: rect.describe('Sprite import border in pixels: [left, bottom, right, top]').optional(), pixels_per_unit_multiplier: z.number().positive().optional(),
   fill: z.strictObject({ method: z.enum(['Horizontal', 'Vertical', 'Radial90', 'Radial180', 'Radial360']), origin: z.int().nonnegative(), amount: z.number().min(0).max(1), clockwise: z.boolean() }).optional(),
 });
 
@@ -32,7 +34,7 @@ export const uguiNodeSchema = z.strictObject({
   ]),
   components: z.array(text),
   rect_transform: z.strictObject({ anchor_min: vec2, anchor_max: vec2, pivot: vec2, x: axis, y: axis, tolerance: z.number().nonnegative().optional() }).optional(),
-  clip: z.strictObject({ kind: z.enum(['none', 'RectMask2D', 'Mask']), padding: rect.optional(), softness: vec2.optional(), show_mask_graphic: z.boolean().optional(), graphic_node_id: id.optional() }).optional(),
+  clip: z.strictObject({ kind: z.enum(['none', 'RectMask2D', 'Mask']), padding: rect.describe('RectMask2D padding: [left, bottom, right, top]').optional(), softness: vec2.optional(), show_mask_graphic: z.boolean().optional(), graphic_node_id: id.optional() }).optional(),
   images: z.array(uguiImageSchema).optional(),
   references: z.array(z.strictObject({ component: text, component_index: z.int().nonnegative().optional(), field: text, target_node_id: id.nullable(), target_component: text.nullable() })).optional(),
   checks: z.array(z.strictObject({ state_id: id, check_id: id, acceptance_ids: z.array(text) })).default([]),

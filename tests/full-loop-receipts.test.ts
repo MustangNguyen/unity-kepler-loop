@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { hostname } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { CHECK_AGENT } from '../src/orchestration/checks.js';
+import { openDatabase } from '../src/state/database.js';
+import { appendEvent } from '../src/state/events.js';
+import { acquireWorkspaceLock } from '../src/workspace/locks.js';
+import { setup } from './helpers/full-loop.js';
+import { readNext } from './helpers/next.js';
+
+test('verification asks for lost receipts, then for a repair when the command fails', t => {
+  const f = setup(t, 'node gate.cjs');
+  writeFileSync(join(f.checkout, 'gate.cjs'), 'const fs=require("fs");if(fs.existsSync("off")||fs.readFileSync("README.md","utf8")==="broken"){console.error("gate says no");process.exit(1)}');
+  const readme = join(f.checkout, 'README.md');
+  const next = () => { const { action, command } = readNext(f.database, 'smoke', f.resources); return [action, command?.[0]]; };
+  const write = (content: string) => (run: { role: string }) => {
+    if (run.role === 'implementer') writeFileSync(readme, content);
+    return {};
+  };
+  f.execute(f.exec('dispatch', 'smoke'), write('fixed'));
+  f.exec('collect', 'smoke');
+  const integrator = f.startIntegration();
+  // The Integrator report declares exit code 0 while the command now fails.
+  f.signOff(integrator);
+  const log = join(f.resources, f.exec('run-checks', 'smoke').checks[0].log_path);
+  appendFileSync(log, 'edited');
+  const missing = f.verifyOpen();
+  assert.equal(missing.status, 'CHECKS_REQUIRED');
+  assert.equal(missing.next_action, 'run-checks');
+  assert.deepEqual(next(), ['RUN', 'run-checks']);
+  const db = openDatabase(f.database);
+  acquireWorkspaceLock(db, { taskId: 'smoke', round: 2, agentId: CHECK_AGENT, mode: 'write', sessionPath: f.checkout });
+  const started = (pid: number) => appendEvent(db, 'smoke', 'CHECK_RUN_STARTED', { round: 2, pid, hostname: hostname(), started_at: new Date().toISOString() });
+  started(process.pid);
+  assert.deepEqual(next(), ['WAIT', undefined]);
+  started(spawnSync(process.execPath, ['-e', '']).pid);
+  db.close();
+  assert.deepEqual(next(), ['RUN', 'run-checks']);
+  writeFileSync(join(f.checkout, 'off'), '');
+  assert.equal(f.fail('run-checks', 'smoke').status, 2);
+  assert.deepEqual(next(), ['RUN', 'verify']);
+  assert.equal(f.verifyOpen().status, 'REPAIR_REQUIRED');
+  assert.deepEqual(next(), ['RUN', 'repair']);
+  assert.equal(f.exec('status', 'smoke').status, 'INTEGRATING');
+  const later = f.exec('repair', 'smoke');
+  assert.equal(later.round, 3);
+  assert.match(JSON.parse(readFileSync(later.manifest, 'utf8')).actions['agent-001'].prompt, /CHECK_FAILED[\s\S]*gate says no/);
+});

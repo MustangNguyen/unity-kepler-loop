@@ -11,11 +11,18 @@ Mỗi phần UI phải truy được từ yêu cầu và Figma đến đúng ass
 | `validate-task` | Kiểm contract theo quy tắc readiness và gate Figma hiện có. Với nguồn bắt buộc, manifest phải hợp lệ và ở trạng thái `RESOLVED`. |
 | `ugui-validate` | Lệnh riêng kiểm `design-survey.json`, `export-request.json` và `ugui-spec.json` theo `ugui-intake`. Controller bootstrap hiện vẫn gọi `validate-task` cho readiness. |
 | `PLAN` | Khi implementation plan có `ugui_path`, handoff kiểm file `ugui-plan` theo contract, plan và binding map nếu có, đồng thời yêu cầu Planner đăng ký file làm evidence. `ugui_path` hiện là tùy chọn. |
-| `ugui-audit` | Lệnh riêng đọc scene/prefab serialize và ghi evidence. Hiện kiểm đường dẫn GameObject, component nhận diện được, sibling index khi khai báo, `Image.type` và sự tồn tại của trường reference. |
+| `ugui-audit` | So plan UGUI đã duyệt với scene/prefab serialize và ghi evidence. Mỗi node được kiểm trong `scene_or_prefab` của chính nó. Có thể truyền `--ugui-spec` để kiểm một đặc tả khác. |
 
-Audit kiểm anchor/pivot của `RectTransform`, kind và thuộc tính mask được khai báo, sprite border/PPU khi Unity import metadata có giá trị, serialized reference fileID và records của prefab instance overrides. Runtime-authored nodes cần `runtime-ugui.json` với task/round, plan digest, checkout fingerprint, path/parent/sibling/component và hash screenshot nếu có. Chặng `IMPLEMENT` yêu cầu `ugui-audit.json` PASS và runtime evidence hợp lệ trước khi mở QA. Các giá trị không tồn tại trong serialized YAML hoặc import metadata trả `BLOCKED`/`FAIL`, không suy đoán. [CLI](src/cli.ts) · [PLAN handoff](src/orchestration/handoff.ts) · [Audit](src/assets/ugui-audit.ts) · [Runtime evidence](src/assets/runtime-ugui-evidence.ts)
+Audit kiểm mọi trường được khai báo: đường dẫn, parent, thứ tự sibling, component, anchor, pivot, vị trí và kích thước từng trục, mask, Image, border của sprite, đích của reference và Canvas Scaler. Border và padding viết theo thứ tự `[left, bottom, right, top]`. Trục stretch ghi `offsetMin` và `offsetMax` của trục đó.
 
-`ugui-intake` và `ugui-plan` là hai format được tách theo giai đoạn. Intake giữ khảo sát và yêu cầu export. Handoff gắn với round, contract đã duyệt và binding map. Audit có adapter từ `ugui-plan.scene_or_prefabs` sang input serialized. Hai format vẫn chưa hợp nhất schema, nhưng plan đã duyệt có thể chạy audit trực tiếp. [Schema intake](src/resources/ugui-intake.ts) · [Schema handoff](src/resources/ugui-plan.ts)
+- **`BLOCKED`:** dữ liệu serialize không đủ để xác nhận, ví dụ node nằm trong prefab lồng hoặc script không tra được GUID. Khai báo node trong prefab lồng bằng chính prefab đó.
+- **`safe_area`:** không kiểm được từ YAML nên bị từ chối ngay ở `PLAN`. Dùng check hoặc state để phủ phần này.
+- **Node runtime:** bỏ qua phần YAML và cần `runtime-ugui.json` khớp task, round, digest của plan và fingerprint của checkout.
+- **Binding:** `binding_ids` của Image do `source-audit` kiểm.
+
+Cổng `IMPLEMENT` từ chối file audit của task, vòng, plan hoặc candidate khác, sau đó tự chạy lại audit từ plan đã duyệt và quyết định theo kết quả đó. Task tạo trước chính sách 2 giữ cổng cũ. [CLI](src/cli.ts) · [Handoff](src/orchestration/handoff.ts) · [Audit từ plan](src/assets/ugui-plan-audit.ts) · [Audit đặc tả rời](src/assets/ugui-audit.ts) · [Runtime evidence](src/assets/runtime-ugui-evidence.ts)
+
+`ugui-intake` và `ugui-plan` là hai format được tách theo giai đoạn. Intake giữ khảo sát và yêu cầu export. Handoff gắn với round, contract đã duyệt và binding map. Hai format vẫn chưa hợp nhất schema, nhưng plan đã duyệt có thể chạy audit trực tiếp. [Schema intake](src/resources/ugui-intake.ts) · [Schema handoff](src/resources/ugui-plan.ts)
 
 ## 1. Luồng và điều kiện chuyển chặng
 

@@ -64,7 +64,8 @@ test('paths must match and locks serialize writes and Unity across task IDs and 
     createTask(db, { id, title: id });
     storeWorkspace(db, id, discoverWorkspace(checkout, 'user'));
   }
-  assert.throws(() => guardTaskWorkspace(db, 'wrong', other), /WORKSPACE_CHANGED/);
+  assert.throws(() => guardTaskWorkspace(db, 'wrong', other), /WRONG_CHECKOUT/);
+  assert.equal(getTask(db, 'wrong')?.status, 'CREATED');
   const lock = (taskId: string, agentId: string, mode: 'read' | 'write' | 'unity', sessionPath = root, connection = db) =>
     acquireWorkspaceLock(connection, { taskId, round: 1, agentId, mode, sessionPath });
   const readerOne = lock('one', 'a', 'read');

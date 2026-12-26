@@ -94,3 +94,13 @@ test('passing asset-region pixels do not satisfy the binding criterion', t => {
   assert.equal(result.asset_regions?.[0].binding_status, 'BLOCKED');
   assert.equal(result.status, 'BLOCKED');
 });
+
+test('an evidence registration error is reported beside the verdict and releases the database', t => {
+  const f = fixture(t);
+  // This state has no task row, so the evidence table rejects the insert.
+  const failed = f.compare();
+  assert.equal(failed.status, 'PASS');
+  assert.equal(failed.evidence_registered, false);
+  assert.match(String(failed.evidence_error), /FOREIGN KEY/);
+  rmSync(join(f.state, 'state'), { recursive: true });
+});

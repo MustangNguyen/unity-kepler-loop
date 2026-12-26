@@ -19,16 +19,7 @@ export interface UguiNodeSpec {
 }
 export interface UguiSpecification { schema_version?: number; task_id?: string; scene?: string; prefab?: string; nodes: UguiNodeSpec[]; states?: unknown[]; runtime_capture?: { required?: boolean; evidence_path?: string } }
 export interface UguiAuditCheck { node_id: string; path: string; check_id: string; field: string; expected: unknown; actual: unknown; status: 'PASS'|'FAIL'|'BLOCKED'; evidence: string }
-export interface UguiAuditReport { schema_version: 1; task_id?: string; status: UguiAuditStatus; checks: UguiAuditCheck[]; diagnostics: string[]; workspace_fingerprint: string; runtime?: { status: 'PASS'|'BLOCKED'; evidence?: string; reason?: string } }
-
-export function auditUguiPlan(projectRoot: string, plan: { task_id?: string; scene_or_prefabs: string[]; nodes: Array<{ id: string; game_object_path: string; parent_id?: string | null; sibling_index?: number; components?: string[]; images?: Array<{ component_index?: number; type: 'Simple'|'Sliced'|'Tiled'|'Filled'; field?: string }>; references?: Array<{ component: string; field: string; target_node_id?: string; target_component?: string }>; }>; }, runtime?: { status?: 'PASS'|'BLOCKED'; evidence?: string; reason?: string }) {
-  const source = plan.scene_or_prefabs[0];
-  const spec: UguiSpecification = { schema_version: 1, task_id: plan.task_id, prefab: source, nodes: plan.nodes.map(node => ({
-    id: node.id, path: node.game_object_path, game_object_path: node.game_object_path, parent_id: node.parent_id,
-    sibling_index: node.sibling_index, components: node.components, images: node.images, references: node.references,
-  })) };
-  return auditUgui(projectRoot, spec, runtime);
-}
+export interface UguiAuditReport { schema_version: 1; task_id?: string; status: UguiAuditStatus; checks: UguiAuditCheck[]; diagnostics: string[]; workspace_fingerprint: string; round?: number; plan_sha256?: string; candidate_digest?: string; runtime?: { status: 'PASS'|'BLOCKED'; evidence?: string; reason?: string } }
 
 function guidExists(root: string, guid: string): boolean { const walk=(dir:string):boolean=>{ if(!existsSync(dir)) return false; for(const entry of readdirSync(dir,{withFileTypes:true})){ const path=resolve(dir,entry.name); if(entry.isDirectory() && walk(path)) return true; if(entry.isFile() && entry.name.endsWith('.meta')) { try { if(readFileSync(path,'utf8').includes(`guid: ${guid}`)) return true; } catch {} } } return false; }; return walk(resolve(root,'Assets')); }
 function sourcePath(root: string, spec: UguiSpecification): string | undefined {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { dirname, resolve, relative } from 'node:path';
+import { basename, dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { taskContractSchema, visualQaCaseSchema, type TaskContract } from './validation/schemas.js';
 import type { z } from 'zod';
@@ -323,22 +323,24 @@ export function runVisualQaCompare(stateRoot: string, taskId: string, caseId: st
   const out = resolve(root, 'evidence', `round-${String(overrides.round ?? 1).padStart(3, '0')}`, 'visual-qa', item.case_id);
   const result = baseResult(taskId, item, reference, implementation); mkdirSync(out, { recursive: true });
   const refPath = logical(root, reference), implPath = logical(root, implementation);
+  const notCompared = (reason: string) => {
+    result.blocking_reason = reason;
+    writeFileSync(resolve(out, 'report.json'), JSON.stringify(result, null, 2));
+    return { ...result, evidence_registered: false, evidence_error: 'The images were not compared.' };
+  };
   const manifestPath = resolve(root, 'intake/figma-resource-manifest.json');
   if (visualQaRequired(contract, root) && (!existsSync(manifestPath) || readJson(manifestPath).status !== 'RESOLVED')) {
-    result.blocking_reason = 'Figma resource manifest is missing or not RESOLVED.';
-    writeFileSync(resolve(out, 'report.json'), JSON.stringify(result, null, 2)); return result;
+    return notCompared('Figma resource manifest is missing or not RESOLVED.');
   }
-  if (!existsSync(refPath) || !existsSync(implPath)) { result.blocking_reason = 'Reference or implementation image is missing.'; writeFileSync(resolve(out, 'report.json'), JSON.stringify(result, null, 2)); return result; }
+  if (!existsSync(refPath) || !existsSync(implPath)) return notCompared('Reference or implementation image is missing.');
   result.reference.sha256 = sha256(refPath); result.implementation.sha256 = sha256(implPath);
   const referenceSize = imageSize(refPath), implementationSize = imageSize(implPath);
   if (!referenceSize || !implementationSize || referenceSize[0] !== implementationSize[0] || referenceSize[1] !== implementationSize[1]) {
-    result.blocking_reason = 'Reference and implementation viewport resolution differ or cannot be read.';
-    writeFileSync(resolve(out, 'report.json'), JSON.stringify(result, null, 2)); return result;
+    return notCompared('Reference and implementation viewport resolution differ or cannot be read.');
   }
   const geometry = geometryError(item, referenceSize);
   if (geometry || (item.regions && item.regions.reference_sha256 !== result.reference.sha256)) {
-    result.blocking_reason = geometry ?? 'Reference image differs from the approved SHA-256.';
-    writeFileSync(resolve(out, 'report.json'), JSON.stringify(result, null, 2)); return result;
+    return notCompared(geometry ?? 'Reference image differs from the approved SHA-256.');
   }
   const config = resolve(out, 'thresholds.json'); writeFileSync(config, JSON.stringify({ pass_changed_fraction: item.thresholds.max_difference }));
   const rawPath = resolve(out, 'report.json');
@@ -374,17 +376,27 @@ export function runVisualQaCompare(stateRoot: string, taskId: string, caseId: st
     }
   }
   writeFileSync(resolve(out, 'report.json'), JSON.stringify(result, null, 2));
-  const database = resolve(stateRoot, 'state/loop.db');
+  const paths = [...['report.json', 'report.md'].map(name => resolve(out, name)),
+    ...Object.keys(result.output_sha256 ?? {}).map(path => resolve(root, path))].filter(existsSync);
+  const evidence_error = registerEvidence(stateRoot, taskId, overrides.round ?? 1, item.case_id, root, paths);
+  return { ...result, evidence_registered: evidence_error === undefined, ...(evidence_error === undefined ? {} : { evidence_error }) };
+}
+
+/** A registration failure is reported beside the image verdict, which stays valid on its own. */
+function registerEvidence(stateRoot: string, taskId: string, round: number, caseId: string, root: string, paths: string[]) {
+  let db: ReturnType<typeof openDatabase> | undefined;
   try {
-    const db = openDatabase(database); const roundId = `${taskId}-round-${String(overrides.round ?? 1)}`; const now = new Date().toISOString();
-    const artifactPaths = ['report.json', 'report.md'].map(name => resolve(out, name));
-    artifactPaths.push(...Object.keys(result.output_sha256 ?? {}).map(path => resolve(root, path)));
-    for (const path of artifactPaths.filter(existsSync)) {
-      db.prepare('INSERT INTO evidence(task_id,round_id,type,path,sha256,description,timestamp) VALUES (?,?,?,?,?,?,?)').run(taskId, roundId, path.endsWith('.json') || path.endsWith('.md') ? 'log' : 'diff', relative(root, path), sha256(path), `Visual QA ${item.case_id}`, now);
+    db = openDatabase(resolve(stateRoot, 'state/loop.db'));
+    const now = new Date().toISOString();
+    const insert = db.prepare('INSERT INTO evidence(task_id,round_id,type,path,sha256,description,timestamp) VALUES (?,?,?,?,?,?,?)');
+    db.exec('BEGIN IMMEDIATE');
+    for (const path of paths) {
+      insert.run(taskId, `${taskId}-round-${round}`, /\.(json|md)$/.test(path) ? 'log' : 'diff', relative(root, path), sha256(path), `Visual QA ${caseId}`, now);
     }
-    db.close();
-  } catch { /* Evidence registration must not hide the QA result. */ }
-  return result;
+    db.exec('COMMIT');
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  } finally { db?.close(); }
 }
 export function visualQaBatch(stateRoot: string, taskId: string, round = 1) {
   const { contract, root } = contractAt(stateRoot, taskId); const cases = requiredCases(contract, root).filter(item => item.required !== false);
@@ -436,7 +448,7 @@ export function visualQaGate(stateRoot: string, taskId: string, resources: strin
       }
       const fixtures = item.regions?.dynamic.filter(region => region.strategy === 'fixture') ?? [];
       if (fixtures.length) {
-        const evidenceRound = Number(dirname(dirname(dirname(report))).split('/').at(-1)?.slice(6));
+        const evidenceRound = Number(basename(dirname(dirname(dirname(report)))).slice(6));
         const bindings = approvedVisualBindings(stateRoot, { taskId, round: evidenceRound, resources: root, contract }, bindingPath);
         if (!fixtures.every(region => bindings?.fixtureCaptured(item.case_id, region.state, region.fixture, result.implementation.sha256!))) {
           return blocked('Visual fixture capture is stale or missing.');

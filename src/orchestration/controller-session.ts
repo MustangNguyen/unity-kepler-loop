@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { reportProtocolEnabled } from './report-protocol.js';
 import type { Workspace } from '../workspace/discovery.js';
@@ -22,6 +23,26 @@ export function controllerLeaseInstructions(cli: string, taskId: string, protoco
   return `For actions with lock_owner=controller, use inbox_read and match the native sender ID to the recorded session for the task, round and slot. On LEASE_READY, run \`${cli} controller-lock ${taskId} --round <round> --agent <agent-id> --session <native-sender-id> --checkout <reported-checkout> --branch <reported-branch> --request <request-uuid>\`, with shell-quoted values. Add --unity when the session requests Unity. On LOCK_BUSY keep the slot waiting and retry after the conflicting lock is released. On success use session_send to prompt that same session with the LEASE_GRANTED JSON. On recovery reconcile its prior prompts before resending a grant. On LEASE_DONE from the recorded sender, after it confirms work and Unity use have stopped, run \`${cli} controller-unlock ${taskId} --round <round> --agent <agent-id> --session <native-sender-id> --token <reported-token>\`. Then advance the handoff or collect. A report file or an idle session alone does not authorize release. For rework, send the existing session a new prompt to report LEASE_READY again.`;
 }
 
+/** Hide controller storage from the checkout that contains it, unless that would disturb a running task's fingerprint. */
+export function ignoreControllerStorage(db: DatabaseSync, stateRoot: string) {
+  const files = ['state', 'resources/tasks'].map(folder => resolve(stateRoot, folder, '.gitignore')).filter(file => !existsSync(file));
+  if (!files.length) return;
+  const root = realpathSync(stateRoot);
+  const active = db.prepare(`SELECT t.id, w.path FROM tasks t JOIN task_workspaces w ON w.task_id=t.id
+    WHERE t.status NOT IN ('DONE','FAILED','CANCELLED') ORDER BY t.id`).all().filter(row => {
+    const path = relative(String(row.path), root);
+    return path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
+  }).map(row => String(row.id));
+  if (active.length) return {
+    storage_warning: 'Controller storage is not ignored by Git because unfinished tasks use the checkout that contains it. Finish or cancel them, then create a new task.',
+    active_tasks: active,
+  };
+  for (const file of files) {
+    mkdirSync(resolve(file, '..'), { recursive: true });
+    writeFileSync(file, '*\n', { flag: 'wx' });
+  }
+}
+
 export function installReportProtocol(resources: string) {
   const directory = resolve(resources, 'workflow');
   mkdirSync(directory, { recursive: true });
@@ -34,16 +55,17 @@ export function installReportProtocol(resources: string) {
 
 function orchestrationSteps(taskId: string, root: string, resources: string, staged: boolean, protocol: boolean, step: number) {
   const cli = controllerCommand(root);
-  const receipt = resolve(resources, 'session-receipt-round-<round>.json');
   const command = (name: string, args = '') => `\`${cli} ${name} ${taskId}${args}\``;
-  const handoff = command('handoff-check', ' --round <round> --adapter manual');
-  return `${step}. Start the first execution round with ${command('dispatch', ' --round 1 --adapter manual')}. This round uses the ${staged ? 'staged' : 'legacy'} workflow recorded by the CLI. Read the returned launchable list and manifest.
-${step + 1}. For each launchable slot run ${command('workspace-check', ' --round <round> --agent <agent-id>')}. Use session_list to match the task, round, action title and exact checkout. If a native session already matches, use its ID. If none exists, call session_start in that checkout with the action title and prompt. If the match is ambiguous, stop with the conflicting details and leave leases intact.
-${step + 2}. As soon as Kepler returns the native ID, write the slot-to-ID mapping to ${receipt}. Replace <round> with the round number. Run ${command('record-sessions', ' --round <round>')} and confirm the ID in runs before handling its lease messages. The receipt can contain just that slot or be cumulative. For agent-owned locks, have the agent retry after registration if it sees HANDOFF_WAITING.
-   ${controllerLeaseInstructions(cli, taskId, protocol)}
-${step + 3}. After each execution or repair report and release, including Tester release, run ${handoff}. Start the next slot using the fresh launchable list. On WAITING, REWORK or BLOCKED, report the reason and resolve it with the same slot and native session. When the CLI returns READY/COLLECT, run ${command('collect', ' --round <round>')}. For FAIL with task still REVIEWING, run ${command('repair', ' --round <round> --adapter manual')} and repeat the same flow. Surface the reason if BLOCKED or FAILED.
-${step + 4}. For PASS, run ${command('integrate', ' --adapter manual')}. Reconcile or start the single Integrator and record its native ID. After its report and release, run ${command('verify')}. Report the actual status and links to its report and evidence manifest.
-${step + 5}. On restart run ${command('recover')}. Reconcile the saved round, roster, native IDs and leases with Kepler. For a matching session started before its receipt was saved, record its existing ID. If an older Planner already reported PASS, verify its identity, report and release, then record its existing ID and run ${handoff}. If the release cannot be bound to that report, resume the same session for a fresh lease and verified release when supported. With ambiguous identity or unavailable resume, report the blocker and leave the lease and roster intact. Use ${handoff} to recreate a missing manifest. In REVIEWING repeat collection to read the verdict. In INTEGRATING reconcile the Integrator or run verify after its report and release.`;
+  return `${step}. Ask the CLI for the next step with ${command('next')}. It only reads state. Do exactly the one action it returns, then ask again, until action is NONE. This task uses the ${staged ? 'staged' : 'legacy'} workflow recorded by the CLI. The returned command is an argument list: append it to \`${cli}\` and quote each argument for the current shell. When a command fails, report its error and fix the cause before asking again.
+   - RUN: run the command, for example dispatch, handoff-check, collect, run-checks, integrate, verify or repair. Exit code 2 means the result needs another step, which next returns.
+   - START_SESSION: for each slot run ${command('workspace-check', ' --round <round> --agent <agent-id>')}. Use session_list to match the task, round, title and exact checkout. If a native session already matches, use its ID. If none exists, call session_start in that checkout with the title and the text of prompt_path. If the match is ambiguous, stop with the conflicting details and leave leases intact. As soon as Kepler returns the native ID, write the slot-to-ID mapping to receipt_path, run the command and confirm the ID in runs before handling its lease messages. The receipt can contain just that slot or be cumulative. For agent-owned locks, have the agent retry after registration if it sees HANDOFF_WAITING.
+   - RESUME_SESSION: send the reason to the listed session. Ask it to correct its report or work under a fresh lease and release again. If an Implementer reported FAIL and cannot continue in that session, run ${command('repair', ' --round <round>')}.
+   - WAIT: handle incoming lease messages and wait for the listed session. A report file or an idle session alone does not authorize a release.
+   - ASK_USER: tell the user the reason. Run the returned command only after they confirm that the cause is resolved.
+   - RUN_INTAKE: finish the intake steps above, then run the command.
+${step + 1}. ${controllerLeaseInstructions(cli, taskId, protocol)}
+${step + 2}. When action is NONE, report the actual status and link the final report and evidence manifest. When a repair result contains a warning, tell the user before starting more sessions. If the user abandons the task, run ${command('cancel', ' --reason <text>')}.
+${step + 3}. On restart run ${command('recover')}. Reconcile the saved round, roster, native IDs and leases with Kepler before asking for the next step. For a matching session started before its receipt was saved, record its existing ID. If a report was written without a verified release, resume the same session for a fresh lease and release when supported. With ambiguous identity or unavailable resume, report the blocker and leave the lease and roster intact. Never start a second session for a slot that already has one.`;
 }
 
 export function refreshControllerOrchestration(taskId: string, root: string, resources: string, staged: boolean) {
@@ -53,7 +75,8 @@ export function refreshControllerOrchestration(taskId: string, root: string, res
     copyFileSync(resolve(packageRoot, 'schemas', name + '.json'), resolve(workflow, name + '.schema.json'));
   }
   const existing = readFileSync(prompt, 'utf8');
-  const section = /^([0-9]+)\. Start the (?:first )?execution round with.*\r?\n[\s\S]*?^[0-9]+\. On restart.*$/m;
+  // Older prompts list the commands themselves instead of calling next.
+  const section = /^([0-9]+)\. (?:Start the (?:first )?execution round with|Ask the CLI for the next step).*\r?\n[\s\S]*?^[0-9]+\. On restart.*$/m;
   const match = section.exec(existing);
   if (!match) throw new Error(`Cannot locate the orchestration steps in ${prompt}.`);
   const steps = orchestrationSteps(taskId, root, resources, staged, reportProtocolEnabled(resources), Number(match[1]));
@@ -109,8 +132,8 @@ export function writeControllerBootstrap(taskId: string, root: string, resources
   }, null, 2));
   writeFileSync(contract, JSON.stringify({ task_id: taskId, status: 'PENDING' }, null, 2));
   writeFileSync(figmaManifest, JSON.stringify({ schema_version: 2, references: [], assets: [], task_id: taskId, status: ui ? 'PENDING' : 'NOT_REQUIRED', mcp_server: null, figma_files: [], frames: [], nodes: [], resources: [], candidates: [] }, null, 2));
-  const intakeSteps = staged ? `2. Start one dedicated BA session in the attached checkout. BA owns ${clarification}, ${requirement} and the requirement portion of ${contract}. BA must close scope from the ticket, images and links. For an existing popup merge, preserve current behavior and data sources by default. Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to ${clarification}, wait for user answers, record each answer with source \"user\", then update the log before returning READY. Never return NEEDS_CLARIFICATION with an empty questions array. A READY requirement contract does not require resolved Figma links yet.
-3. If the requirement marks design_reference.required=true, start Resource Resolver to fill ${figmaManifest} using approved Figma access. Ticket 213's link and images are enough to begin lookup. List every required implementation asset in design_reference.assets with its node, state and field path. Persist stable usage_id values and identify each repeated occurrence separately. Resolve each to a separate approved source in manifest.assets and put QA frames in references. If multiple frames match, record candidates and ask the user to choose. If access is missing, name the resource and permission needed. Stop on BLOCKED or AMBIGUOUS. Have BA finish ${contract} using only the resolved design references, the workspace and agreed requirements, then release its lock. Run \`${cli} validate-task ${taskId} --ui\`. Stop unless the final contract passes READY.` : `2. Start one dedicated BA session in the attached checkout. Give it only the ticket, images, links, contract schema and this task's workspace metadata. BA must close scope from the ticket, images and links. For an existing popup merge, preserve current behavior and data sources by default. Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to ${clarification}, wait for user answers, record each answer with source \"user\", then update the log before returning READY. Never return NEEDS_CLARIFICATION with an empty questions array. The BA session owns ${clarification}, ${requirement}, and the requirement portion of ${contract}; it must never invent Figma URLs or node IDs and must release its BA lock after the requirement is ready.
+  const intakeSteps = staged ? `2. Start one dedicated BA session in the attached checkout. BA owns ${clarification}, ${requirement} and the requirement portion of ${contract}. BA must close scope from the ticket, images and links. When changing existing UI, preserve its current behavior and data sources by default. Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to ${clarification}, wait for user answers, record each answer with source \"user\", then update the log before returning READY. Never return NEEDS_CLARIFICATION with an empty questions array. A READY requirement contract does not require resolved Figma links yet.
+3. If the requirement marks design_reference.required=true, start Resource Resolver to fill ${figmaManifest} using approved Figma access. The ticket's links and images are enough to begin lookup. List every required implementation asset in design_reference.assets with its node, state and field path. Persist stable usage_id values and identify each repeated occurrence separately. Resolve each to a separate approved source in manifest.assets and put QA frames in references. If multiple frames match, record candidates and ask the user to choose. If access is missing, name the resource and permission needed. Stop on BLOCKED or AMBIGUOUS. Have BA finish ${contract} using only the resolved design references, the workspace and agreed requirements, then release its lock. Run \`${cli} validate-task ${taskId} --ui\`. Stop unless the final contract passes READY.` : `2. Start one dedicated BA session in the attached checkout. Give it only the ticket, images, links, contract schema and this task's workspace metadata. BA must close scope from the ticket, images and links. When changing existing UI, preserve its current behavior and data sources by default. Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to ${clarification}, wait for user answers, record each answer with source \"user\", then update the log before returning READY. Never return NEEDS_CLARIFICATION with an empty questions array. The BA session owns ${clarification}, ${requirement}, and the requirement portion of ${contract}; it must never invent Figma URLs or node IDs and must release its BA lock after the requirement is ready.
 3. If the requirement contract says design_reference.required=true, start one Resource Resolver session after BA READY. It owns ${figmaManifest}, uses only the approved Figma MCP scope, records candidates, match methods, node IDs and revision, and returns BLOCKED or AMBIGUOUS when deterministic resolution fails. List every required implementation asset in design_reference.assets with its node, state and field path. Persist stable usage_id values and identify each repeated occurrence separately. Resolve each to a separate approved source in manifest.assets and put QA frames in references. If multiple frames match, surface candidates for user selection. It must not edit requirements or Unity code.
 4. After Resource Resolver finishes, have BA complete ${contract} from the verified manifest, workspace and agreed requirements. Then run \`${cli} validate-task ${taskId}\`. When design_reference.required=true, do not run validation before the manifest is RESOLVED. Stop unless the final contract passes READY.`;
   writeFileSync(prompt, `# Unity kepler loop Controller: ${taskId}

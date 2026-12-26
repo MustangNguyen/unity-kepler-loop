@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { appendEvent } from '../state/events.js';
 import { guardTaskWorkspace } from './guard.js';
 import { currentHead, gitRead } from './discovery.js';
+import { readOnlyFingerprint } from './evidence.js';
 
 export type LockMode = 'read' | 'write' | 'unity';
 
@@ -28,7 +29,7 @@ export function assertLockAvailable(db: DatabaseSync, path: string, input: LockR
 }
 
 export function acquireWorkspaceLock(db: DatabaseSync, input: {
-  taskId: string; round: number; agentId: string; mode: LockMode; sessionPath: string; requestId?: string;
+  taskId: string; round: number; agentId: string; mode: LockMode; sessionPath: string; requestId?: string; controllerRoot?: string;
 }, check?: () => void) {
   const workspace = guardTaskWorkspace(db, input.taskId, input.sessionPath);
   const token = randomUUID();
@@ -52,8 +53,9 @@ export function acquireWorkspaceLock(db: DatabaseSync, input: {
     }
     assertLockAvailable(db, workspace.path, input);
     const statusBefore = gitRead(workspace.path, 'status', '--porcelain=v1');
-    db.prepare(`INSERT INTO workspace_locks(token,path,task_id,round,agent_id,mode,acquired_at,head_before,status_before)
-      VALUES (?,?,?,?,?,?,?,?,?)`).run(token, workspace.path, input.taskId, input.round, input.agentId, input.mode, new Date().toISOString(), currentHead(workspace.path), statusBefore);
+    const contentBefore = input.mode === 'read' ? readOnlyFingerprint(workspace, input.controllerRoot) : null;
+    db.prepare(`INSERT INTO workspace_locks(token,path,task_id,round,agent_id,mode,acquired_at,head_before,status_before,content_before)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(token, workspace.path, input.taskId, input.round, input.agentId, input.mode, new Date().toISOString(), currentHead(workspace.path), statusBefore, contentBefore);
     if (input.requestId) {
       appendEvent(db, input.taskId, 'CONTROLLER_LEASE_GRANTED', { round: input.round, agent_id: input.agentId, request_id: input.requestId });
     }
@@ -68,6 +70,11 @@ export function acquireWorkspaceLock(db: DatabaseSync, input: {
 export function getWorkspaceLock(db: DatabaseSync, taskId: string, token: string) {
   return db.prepare('SELECT round,agent_id,mode,head_before,status_before,path FROM workspace_locks WHERE task_id=? AND token=?').get(taskId, token) as
     { round: number; agent_id: string; mode: LockMode; head_before: string | null; status_before: string; path: string } | undefined;
+}
+
+/** Null for write locks and for read locks granted before content was recorded. */
+export function lockContentBefore(db: DatabaseSync, token: string) {
+  return (db.prepare('SELECT content_before FROM workspace_locks WHERE token=?').get(token)?.content_before ?? null) as string | null;
 }
 
 export function releaseWorkspaceLock(db: DatabaseSync, taskId: string, token: string, beforeRelease?: () => void) {

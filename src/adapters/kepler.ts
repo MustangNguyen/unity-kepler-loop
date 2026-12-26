@@ -38,7 +38,7 @@ function visualQaInstructions(role: string, command: string, taskId: string, rou
    `After Tester completes, read each report.json under ${reports}. Inspect the screenshots and diffs against the approved design and link the evidence. Report FAIL for visual mismatches and BLOCKED for missing or unusable evidence.`,
   ],
   integrator: [
-   `Read the accepted Tester reports under evidence/round-${String(round - 1).padStart(3, '0')}/visual-qa before final verification. If integration changes the UI, report BLOCKED and request a new QA run for that candidate.`,
+   `Read the accepted Tester reports under evidence/round-${String(round - 1).padStart(3, '0')}/visual-qa before final verification. If the UI needs a change, report FAIL so that a repair round can make and review it.`,
   ],
  };
  const steps = byRole[role];
@@ -72,15 +72,15 @@ export function agentPrompt(input: StartActionInput): string {
     'Do no task work until you hold the returned lock token. If HANDOFF_WAITING, wait for the Controller to record your native session ID and retry. If LOCK_BUSY, wait for the Controller; if WORKSPACE_CHANGED, stop.',
   ]),
   `Read: ${resolve(resources, 'intake/task-contract.json')}, ${resolve(resources, 'intake/requirement-contract.json')}, and the repository README.`,
-  `Scope: ${role === 'implementer' || role === 'integrator' ? 'edit only approved target paths in this checkout' : 'repository read-only; write only reports and evidence'}`,
+  `Scope: ${role === 'implementer' ? 'edit only approved target paths in this checkout' : role === 'integrator' ? 'verify the reviewed content without changing approved target paths' : 'repository read-only; write only reports and evidence'}`,
   ...(role === 'ba' || role === 'planner' || role === 'reviewer'
     ? ['Hard role boundary: do not open Unity, call Unity MCP, or create/change/delete any scene, prefab, asset, script, or other checkout file.']
     : []),
   'Never create, change or remove a worktree or branch, edit controller state or other agents’ reports, or claim PASS without evidence.',
   ...visualQaInstructions(role, command, taskId, round, resources),
-  ...(role === 'implementer' || role === 'integrator' ? ['Read each required implementation source in intake/figma-resource-manifest.json and its intake/asset-source-provenance.json evidence. Verify the local file and hash. For DOWNLOADABLE without a local file, run source-preflight for the task to fetch and record provenance first. Run asset-resolve --file with the absolute source path, --node, --file-key and --revision after verifying the file. Include --task and --asset-id for each prepared source in both asset commands. Reuse MATCH. For NOT_FOUND use asset-import once, refresh the index and record the Unity path and GUID. Report BLOCKED for missing, ambiguous or invalid sources or resolution errors. Never import a full-screen reference, invent a substitute or call an importer before resolution.'] : []),
+  ...(role === 'implementer' ? ['Read each required implementation source in intake/figma-resource-manifest.json and its intake/asset-source-provenance.json evidence. Verify the local file and hash. For DOWNLOADABLE without a local file, run source-preflight for the task to fetch and record provenance first. Run asset-resolve --file with the absolute source path, --node, --file-key and --revision after verifying the file. Include --task and --asset-id for each prepared source in both asset commands. Reuse MATCH. For NOT_FOUND use asset-import once with --token set to your current lease token, refresh the index and record the Unity path and GUID. Report BLOCKED for missing, ambiguous or invalid sources or resolution errors. Never import a full-screen reference, invent a substitute or call an importer before resolution.'] : []),
   ...(role === 'ba' ? [
-    'BA gate: own clarification-log.json and requirement-contract.json. Close scope from the ticket, images and links. Preserve current behavior and data sources for existing popup merges unless the ticket says otherwise.',
+    'BA gate: own clarification-log.json and requirement-contract.json. Close scope from the ticket, images and links. When changing existing UI, preserve its current behavior and data sources unless the ticket says otherwise.',
     'Ask only questions whose answers can change scope or acceptance criteria. If clarification is needed, write concrete questions to clarification-log.json, wait for user answers, record each answer with source: "user", then update the log before returning READY. Never return NEEDS_CLARIFICATION with questions: [].',
     'Never invent Figma URLs, frame IDs, node IDs, or asset choices. Resource Resolver owns Figma lookup after the requirement is READY.',
   ] : []),

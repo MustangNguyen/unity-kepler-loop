@@ -80,11 +80,13 @@ export function openDatabase(path = 'state/loop.db', readOnly = false): Database
   if (!lockColumns.some(column => column.name === 'status_before')) {
     db.exec("ALTER TABLE workspace_locks ADD COLUMN status_before TEXT NOT NULL DEFAULT ''");
   }
+  const hasContentBefore = () => db.prepare("SELECT 1 FROM pragma_table_info('workspace_locks') WHERE name='content_before'").get();
   const hasLockOwner = () => db.prepare("SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='lock_owner'").get();
-  if (!hasLockOwner()) {
+  if (!hasLockOwner() || !hasContentBefore()) {
     db.exec('BEGIN IMMEDIATE');
     try {
       if (!hasLockOwner()) db.exec("ALTER TABLE agent_runs ADD COLUMN lock_owner TEXT NOT NULL DEFAULT 'agent'");
+      if (!hasContentBefore()) db.exec('ALTER TABLE workspace_locks ADD COLUMN content_before TEXT');
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');

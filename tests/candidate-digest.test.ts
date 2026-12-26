@@ -1,0 +1,37 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { candidateDigest } from '../src/workspace/evidence.js';
+
+test('the candidate digest follows content in scope, not Git status or HEAD', t => {
+  const path = mkdtempSync(join(tmpdir(), 'kepler-digest-'));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: path, stdio: 'pipe' });
+  const file = (name: string, content: string) => writeFileSync(join(path, name), content);
+  const digest = (...targets: string[]) => candidateDigest({ path }, targets.length ? targets : ['src']);
+  git('init', '-q', '-b', 'main');
+  mkdirSync(join(path, 'src'));
+  file('src/a.txt', 'one\n');
+  git('add', '.');
+  git('commit', '-qm', 'Initial');
+  const original = digest();
+  file('src/a.txt', 'two\n');
+  file('src/màn hình [1].txt', 'new\n');
+  const edited = digest();
+  assert.notEqual(edited, original);
+  git('add', '.');
+  assert.equal(digest(), edited);
+  git('commit', '-qm', 'Same content');
+  assert.equal(digest(), edited);
+  file('outside.txt', 'ignored');
+  assert.equal(digest(), edited);
+  assert.notEqual(digest('.'), edited);
+  rmSync(join(path, 'src/màn hình [1].txt'));
+  file('src/a.txt', 'one\n');
+  assert.equal(digest(), original);
+  file('src/a.txt', 'onE\n');
+  assert.notEqual(digest(), original);
+});

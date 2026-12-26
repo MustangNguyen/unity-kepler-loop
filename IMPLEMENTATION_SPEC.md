@@ -236,12 +236,10 @@ execution:
   switch_branches: false
 integration:
   role: integrator
-  requires: [all_required_reports, valid_evidence, no_high_findings]
+  requires: [passing_qa_for_current_candidate, passing_check_receipts, valid_evidence]
 repair:
   enabled: true
-  strategy: affected_agents_only
 recovery:
-  resume_stopped_sessions: true
   preserve_reports: true
   idempotent_dispatch: true
 ```
@@ -281,7 +279,7 @@ Scheduler phải:
 - tạo session mới cho mỗi agent ở mỗi round, kể cả repair và integration;
 - chỉ resume session của đúng run đang dở trong round hiện tại;
 - từ chối ID session đã gắn với round khác của cùng task;
-- repair chỉ giao các vai trò liên quan đến finding; chuyển giao qua contract, checkout, report và evidence liên quan, không mang theo lịch sử chat.
+- repair giao các vai trò liên quan đến finding; vòng có Implementer luôn có cả Tester và Reviewer; chuyển giao qua contract, checkout, report và evidence liên quan, không mang theo lịch sử chat.
 
 `dispatch` idempotent theo `(task_id, round, agent_id)`.
 
@@ -383,9 +381,9 @@ Integration tests:
 2. Ticket đủ dữ liệu -> `READY`.
 3. Dispatch 3 và 6 agents -> đúng số run.
 4. Duplicate dispatch -> không tạo run thứ hai.
-5. Agent FAIL -> repair đúng agent liên quan.
+5. Agent FAIL -> repair đúng agent liên quan. Có Implementer thì có cả Tester và Reviewer.
 6. Tất cả PASS -> `INTEGRATING`.
-7. Integrator FAIL -> `FAILED`.
+7. Integrator FAIL -> `REPAIR_REQUIRED`, task giữ `INTEGRATING` để `repair` tiếp.
 8. Controller restart -> state khôi phục.
 9. STOPPED session -> resume đúng run.
 10. Missing evidence -> không `DONE`.

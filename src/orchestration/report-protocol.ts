@@ -6,7 +6,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { agentReportSchema, implementationPlanSchema, reportEvidenceSchema, type AgentReport } from '../validation/schemas.js';
 import { calculateVerdict, resourceFile, type ReportRun } from './verdict.js';
-import { contractDigest, contractFor } from './finalize.js';
+import { contractDigest, contractFor, integratorReportIssues } from './finalize.js';
+import { policyVersion } from '../state/events.js';
 import { assertIntegrationBindings, isStagedWorkflow, qaBasis, validateStagedReport } from './handoff.js';
 import { digestFile, recordWorkspaceEvidence, workspaceFingerprint } from '../workspace/evidence.js';
 import type { Workspace } from '../workspace/discovery.js';
@@ -233,24 +234,8 @@ export function checkReport(db: DatabaseSync, slot: Slot) {
   }
   if (run.role === 'integrator' && report.status === 'PASS') {
     const mapped = assertIntegrationBindings(db, { taskId, round, resources, contract });
-    for (const criterion of contract.acceptance_criteria.filter(item => item.required)) {
-      const results = report.acceptance_results?.filter(item => item.id === criterion.id);
-      if (results?.length !== 1 || results[0].status !== 'PASS') {
-        fail(slot, 'acceptance_results', 'ACCEPTANCE_REQUIRED', `Provide one passing result with evidence for ${criterion.id}.`);
-      }
-    }
-    for (const required of contract.validation_commands) {
-      if (mapped?.runtime && required.name === 'runtime-binding-capture') continue;
-      const checks = report.commands.filter(item => item.command === required.command);
-      if (!checks.length || checks.some(item => item.exit_code !== 0 || item.duration_ms > required.timeout_seconds * 1000)) {
-        fail(slot, 'commands', 'COMMAND_REQUIRED', `Run the approved command within its timeout: ${required.command}`);
-      }
-    }
-    for (const requirement of contract.required_evidence) {
-      if (report.evidence_requirements?.filter(item => item.requirement === requirement).length !== 1) {
-        fail(slot, 'evidence_requirements', 'REQUIRED_EVIDENCE', `Map exactly one registered artifact to: ${requirement}`);
-      }
-    }
+    const [issue] = integratorReportIssues(contract, report, resources, { commands: policyVersion(db, taskId) < 2, runtime: mapped?.runtime });
+    if (issue) fail(slot, issue.path, issue.code, issue.message);
   }
   const digest = sha256(JSON.stringify(report));
   const previous = existsSync(files.receipt) ? readJson(files.receipt) as Receipt : undefined;

@@ -23,6 +23,8 @@ export type RuntimeUguiEvidence = z.infer<typeof runtimeUguiEvidenceSchema>;
 export type RuntimeUguiExpectedNode = {
   id: string; game_object_path: string; parent_id?: string | null; sibling_index?: number;
   components?: string[];
+  /** Set when the parent is not among the expected runtime nodes. */
+  parent_path?: string | null;
 };
 
 export function runtimeUguiEvidenceDigest(value: unknown) {
@@ -57,7 +59,7 @@ export function validateRuntimeUguiEvidence(input: {
       if (actual.path !== node.game_object_path) errors.push(`Runtime node ${node.id} path mismatch.`);
       if (node.sibling_index !== undefined && actual.sibling_index !== node.sibling_index) errors.push(`Runtime node ${node.id} sibling index mismatch.`);
       const parent = input.expectedNodes.find(item => item.id === node.parent_id);
-      if ((parent?.game_object_path ?? null) !== actual.parent_path) errors.push(`Runtime node ${node.id} parent mismatch.`);
+      if ((node.parent_path !== undefined ? node.parent_path : parent?.game_object_path ?? null) !== actual.parent_path) errors.push(`Runtime node ${node.id} parent mismatch.`);
       if (node.components?.length && !node.components.includes(actual.component)) errors.push(`Runtime node ${node.id} component mismatch.`);
     }
     for (const image of state.image ? [state.image] : []) {

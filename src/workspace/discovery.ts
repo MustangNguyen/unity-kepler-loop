@@ -9,11 +9,16 @@ export interface Workspace {
 }
 
 export function gitRead(cwd: string, ...args: string[]): string {
+  return gitInput(cwd, undefined, ...args);
+}
+
+export function gitInput(cwd: string, input: string | undefined, ...args: string[]): string {
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_PREFIX']) {
     delete (env as NodeJS.ProcessEnv)[key];
   }
-  return execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 });
+  return execFileSync('git', args, { cwd, env, encoding: 'utf8', input,
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 });
 }
 
 export function currentHead(path: string): string | null {
@@ -25,8 +30,12 @@ export function currentHead(path: string): string | null {
   }
 }
 
+export function checkoutRoot(path: string) {
+  return realpathSync(gitRead(path, 'rev-parse', '--show-toplevel').trimEnd());
+}
+
 export function discoverWorkspace(cwd: string, owner: Workspace['managed_by']) {
-  const path = realpathSync(gitRead(cwd, 'rev-parse', '--show-toplevel').trimEnd());
+  const path = checkoutRoot(cwd);
   const branch = gitRead(path, 'branch', '--show-current').trimEnd();
   if (!branch) throw new Error('Current checkout has a detached HEAD; attach a named branch outside Unity kepler loop first.');
   const gitDir = realpathSync(gitRead(path, 'rev-parse', '--absolute-git-dir').trimEnd());

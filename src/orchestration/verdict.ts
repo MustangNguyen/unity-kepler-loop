@@ -62,7 +62,7 @@ export function calculateVerdict(reports: AgentReport[], requiredAgents = report
   const affected = reports.filter(report => reportStatus(report) !== 'PASS');
   const complete = requiredAgents > 0 && reports.length === requiredAgents &&
     new Set(reports.map(report => report.agent_id)).size === reports.length;
-  const status = !complete || affected.some(report => reportStatus(report) === 'BLOCKED')
+  const status: AgentReport['status'] = !complete || affected.some(report => reportStatus(report) === 'BLOCKED')
     ? 'BLOCKED' : affected.length ? 'FAIL' : 'PASS';
   return {
     status,

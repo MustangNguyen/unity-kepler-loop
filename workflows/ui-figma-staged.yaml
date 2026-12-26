@@ -1,3 +1,4 @@
+# Descriptive only: the CLI does not read this file. The enforced rules live in the CLI gates.
 name: ui-figma-staged-v2
 version: 2
 intake:
@@ -19,12 +20,10 @@ execution:
   switch_branches: false
 integration:
   role: integrator
-  requires: [all_required_reports, valid_evidence, no_high_findings]
+  requires: [passing_qa_for_current_candidate, passing_check_receipts, valid_evidence]
 repair:
+  # There is no round limit after QA. From the third repair on, the CLI returns a warning for the user.
   enabled: true
-  max_rounds: 2
-  strategy: affected_agents_only
 recovery:
-  resume_stopped_sessions: true
   preserve_reports: true
   idempotent_dispatch: true
