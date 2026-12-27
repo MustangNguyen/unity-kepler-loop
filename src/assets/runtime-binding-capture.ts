@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { resourceFile } from '../orchestration/verdict.js';
+import { resourceFile } from '../workspace/resource-file.js';
 import { appendEvent } from '../state/events.js';
 import { bindingLocatorSchema, bindingStateCheckSchema, type BindingMap, type TaskContract } from '../validation/schemas.js';
 import { digestFile } from '../workspace/evidence.js';

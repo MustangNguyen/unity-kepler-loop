@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { posix, resolve } from 'node:path';
 import { createMappedLocatorReader } from '../assets/mapped-binding.js';
-import { resourceFile } from '../orchestration/verdict.js';
+import { resourceFile } from '../workspace/resource-file.js';
 import { requiredVisualQaCases } from '../visual-qa.js';
 import {
   assetUsageManifestSchema, bindingMapSchema, figmaResourceManifestSchema,

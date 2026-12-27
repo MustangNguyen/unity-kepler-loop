@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { validateAgentReport, type AgentReport } from '../validation/schemas.js';
 import { appendEvent } from '../state/events.js';
+import { resourceFile } from '../workspace/resource-file.js';
 
 export interface ReportRun {
   id: string;
@@ -15,24 +16,6 @@ export interface ReportRun {
 
 type Evidence = AgentReport['evidence'][number] & { sha256: string };
 type Receipt = { run_id: string; revision: number; digest: string };
-
-function pathsInside(root: string, file: string) {
-  const subpath = relative(root, file);
-  return subpath !== '' && subpath !== '..' && !subpath.startsWith(`..${sep}`) && !isAbsolute(subpath);
-}
-
-export function resourceFile(resourcesDir: string, path: string) {
-  try {
-    const root = resolve(resourcesDir);
-    const logical = resolve(root, path);
-    if (!pathsInside(root, logical)) throw new Error('Invalid resource path');
-    const physical = realpathSync(logical);
-    if (!pathsInside(realpathSync(root), physical) || !statSync(physical).isFile()) throw new Error('Invalid resource file');
-    return { physical, path: relative(root, logical).split(sep).join('/') };
-  } catch {
-    throw new Error(`Evidence file is missing or outside Resources: ${path}`);
-  }
-}
 
 function sha256(contents: string | Buffer) {
   return createHash('sha256').update(contents).digest('hex');

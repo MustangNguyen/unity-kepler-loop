@@ -11,7 +11,8 @@ import { implementationPlanSchema, assetUsageManifestSchema, type TaskContract, 
 import { candidateDigest, digestFile, workspaceFingerprint } from '../workspace/evidence.js';
 import { contractDigest } from './finalize.js';
 import { reportProtocolEnabled, requireFinalizedReport } from './report-protocol.js';
-import { calculateVerdict, readRunReport, resourceFile, type ReportRun } from './verdict.js';
+import { calculateVerdict, readRunReport, type ReportRun } from './verdict.js';
+import { resourceFile } from '../workspace/resource-file.js';
 import { validateVisualQaCaseArtifact, visualQaRequired } from '../visual-qa.js';
 import { scanRuntimeUsage, validateUsageGraph, createBindingReport } from '../assets/usage-scanner.js';
 import { loadUguiPlan, validateUguiPlan } from '../resources/ugui-plan.js';

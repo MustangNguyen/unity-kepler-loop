@@ -35,14 +35,17 @@ import { validateUguiWorkflowArtifacts } from './resources/ugui-intake.js';
 import { uguiPlanSchema } from './resources/ugui-plan.js';
 import { auditUgui, type UguiAuditReport, type UguiSpecification } from './assets/ugui-audit.js';
 import { auditUguiPlan } from './assets/ugui-plan-audit.js';
+import { liteArguments, runLite } from './lite/cli.js';
 
 const roles: AgentRole[] = ['planner', 'implementer', 'tester', 'reviewer'];
 const reportCommands = ['report-init', 'evidence-add', 'report-check', 'report-finalize'];
-const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|workspace-resume|cancel|refresh-controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|source-preflight|source-audit|binding-checklist|requeue-binding-writer|runtime-binding-capture|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|run-checks|next|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa|ugui-validate|ugui-audit';
+const commands = 'report-init|evidence-add|report-check|report-finalize|init|intake|controller|workspace-resume|cancel|refresh-controller|workspace-check|storage-check|agent-lock|agent-unlock|controller-lock|controller-unlock|validate-task|resource-resolve|source-preflight|source-audit|binding-checklist|requeue-binding-writer|runtime-binding-capture|dispatch|record-sessions|handoff-check|collect|verdict|repair|retry-blocked|run-checks|next|integrate|verify|recover|export-evidence|status|asset-index|asset-resolve|asset-import|asset-audit|asset-usage|visual-qa|ugui-validate|ugui-audit|lite';
 const json = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
 async function main() {
+  const lite = liteArguments(process.argv.slice(2));
+  if (lite) return runLite(lite);
   const { positionals: [command, first, second], values } = parseArgs({
     allowPositionals: true, options: {
       prepare: { type: 'boolean' }, diagnose: { type: 'boolean' }, adapter: { type: 'string' }, ticket: { type: 'string' }, round: { type: 'string' },

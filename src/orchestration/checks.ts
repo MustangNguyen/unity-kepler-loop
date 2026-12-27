@@ -1,9 +1,9 @@
-import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { hostname, uptime } from 'node:os';
 import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { runCommand, type StopReason } from '../checks/run-command.js';
 import { appendEvent, latestEvent } from '../state/events.js';
 import { getTask } from '../state/state-machine.js';
 import type { TaskContract } from '../validation/schemas.js';
@@ -12,11 +12,10 @@ import { acquireWorkspaceLock, releaseWorkspaceLock } from '../workspace/locks.j
 import { currentCandidate, hasRuntimeBindings } from './handoff.js';
 
 type Context = { taskId: string; round: number; resources: string; contract: TaskContract };
-type Command = TaskContract['validation_commands'][number];
 export interface CheckReceipt {
   round: number; name: string; command_sha256: string; candidate_digest: string; status: 'PASS' | 'FAIL';
   exit_code: number | null; duration_ms: number; log_path: string; log_sha256: string;
-  reason?: 'TIMEOUT' | 'START_FAILED' | 'INTERRUPTED' | 'CHECKOUT_MUTATED'; candidate_digest_after?: string;
+  reason?: StopReason | 'CHECKOUT_MUTATED'; candidate_digest_after?: string;
 }
 export interface CheckState { name: string; command: string; status: 'PASS' | 'FAIL' | 'MISSING'; receipt?: CheckReceipt }
 
@@ -73,41 +72,6 @@ export function staleCheckLock(db: DatabaseSync, taskId: string) {
   if (rebooted) return lock;
   try { process.kill(run.pid, 0); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return lock; }
-}
-
-function killTree(pid: number) {
-  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-  else try { process.kill(-pid, 'SIGKILL'); } catch { /* The group already exited. */ }
-}
-
-async function runCommand(command: Command, cwd: string, log: string, signal: AbortSignal) {
-  const started = Date.now();
-  const output = openSync(log, 'wx');
-  try {
-    const child = spawn(command.command, { shell: true, cwd, stdio: ['ignore', output, output], detached: process.platform !== 'win32', windowsHide: true });
-    return await new Promise<{ exit_code: number | null; duration_ms: number; reason?: CheckReceipt['reason'] }>(done => {
-      let reason: CheckReceipt['reason'];
-      let grace: NodeJS.Timeout | undefined;
-      const finish = (exit_code: number | null) => {
-        clearTimeout(timer);
-        clearTimeout(grace);
-        signal.removeEventListener('abort', interrupt);
-        done({ exit_code, duration_ms: Date.now() - started, ...(reason ? { reason } : {}) });
-      };
-      const stop = (why: CheckReceipt['reason']) => {
-        if (reason || child.exitCode !== null || child.pid === undefined) return;
-        reason = why;
-        killTree(child.pid);
-        grace = setTimeout(() => finish(null), 10_000);
-      };
-      const interrupt = () => stop('INTERRUPTED');
-      const timer = setTimeout(() => stop('TIMEOUT'), command.timeout_seconds * 1000);
-      signal.addEventListener('abort', interrupt);
-      child.once('error', () => { reason ??= 'START_FAILED'; finish(null); });
-      child.once('exit', code => finish(reason ? null : code));
-      if (signal.aborted) interrupt();
-    });
-  } finally { closeSync(output); }
 }
 
 /** Run the approved validation commands and record what the CLI observed. */

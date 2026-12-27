@@ -7,7 +7,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { basename, dirname, extname, isAbsolute, resolve } from 'node:path';
 import { buildAssetIndex, indexPath, projectIdFor, resolveAsset, type AssetIndex, type ResolveInput, type ResolveResult } from '../assets-resolver.js';
 import { gitRead } from '../workspace/discovery.js';
-import { resourceFile } from '../orchestration/verdict.js';
+import { resourceFile } from '../workspace/resource-file.js';
 import { assetUsageManifestSchema, figmaResourceManifestSchema, referenceFrames,
   type TaskContract, type ImplementationPlan, type FigmaResourceManifest, type sourceAssetSchema, type BindingMap } from '../validation/schemas.js';
 import { requiredVisualQaCases } from '../visual-qa.js';

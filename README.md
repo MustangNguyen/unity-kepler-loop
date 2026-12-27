@@ -37,6 +37,22 @@ Task resources and workspace evidence live under `resources/tasks/TASK_ID/` in t
 
 Each execution, repair and integration round starts fresh agent sessions. Agents share the checkout and use only the task contract and relevant reports or evidence for handoff. The CLI rejects a session ID already assigned to another round of the task. The Controller session itself persists across rounds and only performs orchestration.
 
+## Lite workflow
+
+One agent does the whole task and the CLI checks the result. It suits refactors and features. UI tasks still need the full workflow.
+
+```bash
+kepler-loop lite runner-init --path ../project-runner --library-from .
+kepler-loop lite init --file task.json
+kepler-loop lite status TASK_ID
+```
+
+Run the commands from the project's checkout, on a branch made for the task. `lite status` names the next step at any time, so a new session can continue from it. Give the worker [roles/lite-worker.md](roles/lite-worker.md) and the reviewer [roles/lite-reviewer.md](roles/lite-reviewer.md).
+
+The runner is a separate worktree with its own `Library`, so Unity tests can run while the Editor has the main checkout open. Close Unity in the source checkout before using `--library-from`. The CLI resets the runner before every command, so never work in it.
+
+Commands in `task.json` run with your permissions. Read them before approving the file. See [LITE_WORKFLOW_SPEC.md](LITE_WORKFLOW_SPEC.md) for the file format, rules and limits.
+
 ## Next step
 
 ```bash

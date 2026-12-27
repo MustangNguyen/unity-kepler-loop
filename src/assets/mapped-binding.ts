@@ -1,6 +1,6 @@
 import { basename, relative, resolve } from 'node:path';
 import { readFileSync, readdirSync } from 'node:fs';
-import { resourceFile } from '../orchestration/verdict.js';
+import { resourceFile } from '../workspace/resource-file.js';
 import type { BindingLocator, BindingMap } from '../validation/schemas.js';
 import { unityBlocks, unityProperties, unityReferenceValue, type UnityReference } from './unity-yaml-parser.js';
 

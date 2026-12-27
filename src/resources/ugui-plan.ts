@@ -1,7 +1,7 @@
 import * as z from 'zod';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { resourceFile } from '../orchestration/verdict.js';
+import { resourceFile } from '../workspace/resource-file.js';
 import { implementationPlanSchema, type BindingMap, type ImplementationPlan, type TaskContract } from '../validation/schemas.js';
 
 const text = z.string().regex(/\S/, 'Must contain non-whitespace text');
